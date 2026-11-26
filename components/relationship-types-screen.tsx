@@ -21,32 +21,19 @@ import { SectionHeader } from "@/components/section-header"
 import { GroupManagerDialog, useGroups } from "@/components/group-manager"
 import { GroupBoard, ViewToggle, type BoardItem, type BoardViewMode, type ReorderUpdate } from "@/components/group-board"
 import { DragRow, DropRow, ListDndContext } from "@/components/list-dnd"
-import { ConfirmationBadge } from "@/components/confirmation-badge"
-import { ConfirmDialog } from "@/components/confirm-dialog"
-import { ConfirmationSummary } from "@/components/confirmation-summary"
 import { PropertySection, type PropertySectionHandle } from "@/components/property-section"
 import { LabelChip } from "@/components/label-chip"
 import { cn } from "@/lib/utils"
 import { UNGROUPED, nextOrder, placeAt, reorderUpdates, sortByOrder, sortGroups } from "@/lib/organize"
-import { deriveConfirmationStatus, type ConfirmationState } from "@/lib/confirmation"
 import type { ConditionSlot, Label, LabelPair, PropertyDef, RelationshipType } from "@/lib/graph-types"
 import {
-  AlertTriangle, ArrowRight, CheckCircle2, ChevronDown, ChevronRight, FileText, Filter, Info,
+  AlertTriangle, ArrowRight, ChevronDown, ChevronRight, FileText, Filter, Info,
   Loader2, Plus, Tags, Trash2, X,
 } from "lucide-react"
 import { useProject } from "@/app/project-context"
 import { useListOrder } from "@/components/use-list-order"
 
 const GROUP_ROW_PREFIX = "group:"
-
-const REL_TYPE_FIELD_LABEL: Record<string, string> = {
-  name: "タイプ名",
-  nameEn: "英語名",
-  description: "説明",
-  labelPairs: "ラベルペア",
-  conditions: "成立条件",
-  properties: "プロパティ",
-}
 
 // 新しい条件項目の初期値
 const newConditionSlot = (): ConditionSlot => ({ id: crypto.randomUUID(), variable: "" })
@@ -88,11 +75,7 @@ export function RelationshipTypesScreen({
   const [viewMode, setViewMode] = useState<BoardViewMode>("list")
   const [collapsedGroupKeys, setCollapsedGroupKeys] = useState<Set<string>>(new Set())
 
-  const [filterState, setFilterState] = useState<"all" | ConfirmationState>("all")
   const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set())
-  const [showConfirm, setShowConfirm] = useState(false)
-  const [confirming, setConfirming] = useState(false)
-  const [unconfirming, setUnconfirming] = useState(false)
 
   // 追加ダイアログ
   const [showAdd, setShowAdd] = useState(false)
@@ -188,12 +171,9 @@ export function RelationshipTypesScreen({
     [knownGroupIds],
   )
 
-  const visible = useMemo(() => {
-    if (filterState === "all") return relTypes
-    return relTypes.filter((r) => deriveConfirmationStatus(r.confirmations).state === filterState)
-  }, [relTypes, filterState])
+  const visible = relTypes
 
-  const canReorder = filterState === "all" && viewMode === "list"
+  const canReorder = viewMode === "list"
 
   const listRows = useMemo<ListRow[]>(() => {
     const buckets = new Map<string, RelationshipType[]>()
@@ -399,15 +379,6 @@ export function RelationshipTypesScreen({
 
   // ─── 確認（承認） ───
   const targets = useMemo(() => relTypes.filter((r) => checkedIds.has(r.id)), [relTypes, checkedIds])
-  const canBulkConfirm = targets.some((r) => deriveConfirmationStatus(r.confirmations).state !== "confirmed")
-  const canBulkUnconfirm = targets.some((r) => deriveConfirmationStatus(r.confirmations).state !== "unconfirmed")
-
-  const applyConfirmations = (updated: (RelationshipType | null)[]) => {
-    const ok = updated.filter((r): r is RelationshipType => r !== null)
-    const byId = new Map(ok.map((r) => [r.id, r]))
-    setRelTypes((prev) => prev.map((r) => byId.get(r.id) ?? r))
-    setCheckedIds(new Set())
-  }
 
   // 使用中のタイプは消せないので、消せたものだけ一覧から外し、残った理由を出す
   const inUseTargets = useMemo(
@@ -440,40 +411,6 @@ export function RelationshipTypesScreen({
       fetchAll()
     } finally {
       setBulkDeleting(false)
-    }
-  }
-
-  const handleConfirm = async (confirmerName: string) => {
-    setConfirming(true)
-    try {
-      const updated = await Promise.all(
-        targets.map((r) =>
-          fetch(`/api/relationship-types/${r.id}/confirmations`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ confirmerName }),
-          }).then((res) => (res.ok ? res.json() : null)),
-        ),
-      )
-      applyConfirmations(updated)
-      setShowConfirm(false)
-    } finally {
-      setConfirming(false)
-    }
-  }
-
-  const handleUnconfirm = async () => {
-    setUnconfirming(true)
-    try {
-      const updated = await Promise.all(
-        targets.map((r) =>
-          fetch(`/api/relationship-types/${r.id}/confirmations`, { method: "DELETE" })
-            .then((res) => (res.ok ? res.json() : null)),
-        ),
-      )
-      applyConfirmations(updated)
-    } finally {
-      setUnconfirming(false)
     }
   }
 
@@ -600,46 +537,9 @@ export function RelationshipTypesScreen({
             </Button>
           </div>
 
-          <div className="flex items-center gap-2 px-6 pb-3 text-xs">
-            <span className="shrink-0 text-muted-foreground">表示フィルター：</span>
-            {([
-              { key: "all", label: "全て" },
-              { key: "confirmed", label: "確認済み" },
-              { key: "confirmed_edited", label: "確認済み*" },
-              { key: "unconfirmed", label: "未確認" },
-            ] as { key: "all" | ConfirmationState; label: string }[]).map((opt) => (
-              <button key={opt.key} type="button"
-                className={cn(
-                  "shrink-0 whitespace-nowrap rounded-full border px-2.5 py-0.5 transition-colors",
-                  filterState === opt.key
-                    ? "border-indigo-400 bg-indigo-100 text-indigo-800 dark:border-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-200"
-                    : "border-border text-muted-foreground hover:bg-muted",
-                )}
-                onClick={() => setFilterState(opt.key)}>
-                {opt.label}
-              </button>
-            ))}
-            {!canReorder && viewMode === "list" && (
-              <span className="text-muted-foreground">（絞り込み中は並べ替えできません）</span>
-            )}
-          </div>
-
-          {checkedIds.size > 0 && (canBulkConfirm || canBulkUnconfirm) && (
+          {checkedIds.size > 0 && (
             <div className="flex items-center gap-2 px-6 pb-3 text-xs">
               <span className="text-muted-foreground">{checkedIds.size}件を：</span>
-              {canBulkConfirm && (
-                <Button size="sm" variant="outline" className="h-7 gap-1.5 bg-transparent"
-                  onClick={() => setShowConfirm(true)}>
-                  <CheckCircle2 className="h-3.5 w-3.5" />確認する
-                </Button>
-              )}
-              {canBulkUnconfirm && (
-                <Button size="sm" variant="outline" className="h-7 gap-1.5 bg-transparent"
-                  onClick={handleUnconfirm} disabled={unconfirming}>
-                  {unconfirming ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <X className="h-3.5 w-3.5" />}
-                  確認を取り消す
-                </Button>
-              )}
               {targets.length > 0 && (
                 <Button size="sm" variant="outline"
                   className="h-7 gap-1.5 bg-transparent text-muted-foreground hover:text-destructive"
@@ -692,7 +592,6 @@ export function RelationshipTypesScreen({
                         <TableHead className="w-20 font-semibold text-foreground">条件有無</TableHead>
                         <TableHead className="w-20 font-semibold text-foreground">利用数</TableHead>
                         <TableHead className="font-semibold text-foreground">ラベルペア</TableHead>
-                        <TableHead className="w-32 font-semibold text-foreground">登録確認</TableHead>
                       </TableRow>
                     </TableHeader>
                     <TableBody>
@@ -701,7 +600,7 @@ export function RelationshipTypesScreen({
                           return (
                             <DropRow key={row.key} id={row.key} enabled={canReorder}
                               className="bg-muted/40 hover:bg-muted/40">
-                              <TableCell colSpan={7} className="py-1.5">
+                              <TableCell colSpan={6} className="py-1.5">
                                 <button type="button"
                                   aria-label={`${row.name}を${collapsedGroupKeys.has(row.groupKey) ? "開く" : "閉じる"}`}
                                   onClick={() => setCollapsedGroupKeys((prev) => toggleIn(prev, row.groupKey))}
@@ -720,7 +619,6 @@ export function RelationshipTypesScreen({
                           )
                         }
                         const r = row.relType
-                        const status = deriveConfirmationStatus(r.confirmations)
                         const pairs = r.labelPairs ?? []
                         return (
                           <DragRow key={row.key} id={r.id} label={r.name} enabled={canReorder}
@@ -771,9 +669,6 @@ export function RelationshipTypesScreen({
                                 </div>
                               ) : "—"}
                             </TableCell>
-                            <TableCell className="align-top">
-                              <ConfirmationBadge state={status.state} latestConfirm={status.latestConfirm} />
-                            </TableCell>
                           </DragRow>
                         )
                       })}
@@ -792,7 +687,6 @@ export function RelationshipTypesScreen({
                 <SectionHeader icon={FileText} title="基本情報" />
                 <div className="space-y-3">
                   <div className="space-y-1 text-xs text-muted-foreground">
-                    <ConfirmationSummary events={selected.confirmations} fieldLabels={REL_TYPE_FIELD_LABEL} />
                     <p>登録日 {formatDateTime(selected.createdAt)}{selected.createdBy ? `（${selected.createdBy}）` : ""}</p>
                     <p>更新日 {formatDateTime(selected.updatedAt)}{selected.updatedBy ? `（${selected.updatedBy}）` : ""}</p>
                     <p>このタイプを使っているリレーションシップ {relCounts[selected.id] ?? 0}件</p>
@@ -985,11 +879,6 @@ export function RelationshipTypesScreen({
           </DialogFooter>
         </DialogContent>
       </Dialog>
-
-      <ConfirmDialog open={showConfirm} onOpenChange={setShowConfirm}
-        title="リレーションシップタイプを確認"
-        description={`${checkedIds.size}件のタイプに確認レコードを追加します。`}
-        submitting={confirming} onSubmit={handleConfirm} />
 
       {currentProject && (
         <GroupManagerDialog open={showGroupManager} onOpenChange={setShowGroupManager}

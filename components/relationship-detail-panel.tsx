@@ -9,7 +9,8 @@ import { Label as FieldLabel } from "@/components/ui/label"
 import { Textarea } from "@/components/ui/textarea"
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { SectionHeader } from "@/components/section-header"
-import { ConfirmationSummary } from "@/components/confirmation-summary"
+import { GraphConfirmationLine } from "@/components/graph-confirmation"
+import { deriveGraphConfirmation } from "@/lib/graph-confirmation"
 import { ConditionValueList, hasIncompleteConditions } from "@/components/condition-fields"
 import { PropertyValueList } from "@/components/property-section"
 import { LabelChips } from "@/components/label-chip"
@@ -20,14 +21,6 @@ import type {
   GraphNode, PropertyDef, Relationship, RelationshipConditions, RelationshipType,
 } from "@/lib/graph-types"
 import { AlertTriangle, ArrowRight, FileText, Filter, Loader2, Pencil, Plus, Tags, Trash2 } from "lucide-react"
-
-const REL_FIELD_LABEL: Record<string, string> = {
-  startNode: "始点ノード",
-  endNode: "終点ノード",
-  properties: "プロパティ",
-  conditions: "成立条件",
-  evidence: "根拠",
-}
 
 function formatDateTime(iso: string | undefined): string {
   if (!iso) return "—"
@@ -240,7 +233,7 @@ export function RelationshipDetailPanel({
           <SectionHeader icon={FileText} title="基本情報" />
           <div className="space-y-3">
             <div className="space-y-1 text-xs text-muted-foreground">
-              <ConfirmationSummary events={selected.confirmations} fieldLabels={REL_FIELD_LABEL} />
+              <GraphConfirmationLine status={deriveGraphConfirmation(selected.confirmations)} />
               <p>作成日 {formatDateTime(selected.createdAt)}{selected.createdBy ? `（${selected.createdBy}）` : ""}</p>
               <p>更新日 {formatDateTime(selected.updatedAt)}{selected.updatedBy ? `（${selected.updatedBy}）` : ""}</p>
             </div>
@@ -387,7 +380,7 @@ export function RelationshipDetailPanel({
             )}
             {endsError && <p className="text-xs text-destructive">{endsError}</p>}
             <p className="text-xs text-muted-foreground">
-              根拠・成立条件・プロパティはそのまま引き継ぎます。確認済みのものは、組み合わせが変わるので未確認に戻ります。
+              根拠・成立条件・プロパティはそのまま引き継ぎます。確認が「済」のものは、組み合わせが変わるので「未」に戻ります。
             </p>
           </div>
           <DialogFooter>

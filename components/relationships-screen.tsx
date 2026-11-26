@@ -17,8 +17,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { TopBar } from "@/components/top-bar"
 import { Tooltip } from "@/components/ui/tooltip"
-import { ConfirmationBadge } from "@/components/confirmation-badge"
-import { ConfirmDialog } from "@/components/confirm-dialog"
+import { GraphConfirmationBadge } from "@/components/graph-confirmation"
 import { DragRow, ListDndContext } from "@/components/list-dnd"
 import { LabelChips } from "@/components/label-chip"
 import { RelationshipAddDialog } from "@/components/relationship-add-dialog"
@@ -26,7 +25,7 @@ import { RelationshipDetailPanel } from "@/components/relationship-detail-panel"
 import { cn } from "@/lib/utils"
 import { ORDER_STEP, orderBetween, placeAt, sortByOrder } from "@/lib/organize"
 import { normalizeName } from "@/lib/normalize"
-import { deriveConfirmationStatus, type ConfirmationState } from "@/lib/confirmation"
+import { deriveGraphConfirmation } from "@/lib/graph-confirmation"
 import { conditionSetsOf, relTypeAllows } from "@/lib/graph-types"
 import type { GraphNode, Label, PropertyDef, Relationship, RelationshipType } from "@/lib/graph-types"
 import {
@@ -43,6 +42,9 @@ function toggleIn(set: Set<string>, id: string): Set<string> {
   return next
 }
 
+// 一覧の「確認」での絞り込み（未／済）
+type ConfirmFilter = "confirmed" | "unconfirmed"
+
 export function RelationshipsScreen({ active }: { active?: boolean }) {
   const { currentProject, loading: projectLoading } = useProject()
   const projectId = currentProject?.id
@@ -57,10 +59,9 @@ export function RelationshipsScreen({ active }: { active?: boolean }) {
 
   const [typeFilter, setTypeFilter] = useState<string>(ALL)
   const [query, setQuery] = useState("")
-  const [filterState, setFilterState] = useState<"all" | ConfirmationState>("all")
+  const [filterState, setFilterState] = useState<"all" | ConfirmFilter>("all")
   const [onlyMismatch, setOnlyMismatch] = useState(false)
   const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set())
-  const [showConfirm, setShowConfirm] = useState(false)
   const [confirming, setConfirming] = useState(false)
   const [unconfirming, setUnconfirming] = useState(false)
 
@@ -139,7 +140,7 @@ export function RelationshipsScreen({ active }: { active?: boolean }) {
     return sortByOrder(
       relationships
         .filter((r) => typeFilter === ALL || r.relTypeId === typeFilter)
-        .filter((r) => filterState === "all" || deriveConfirmationStatus(r.confirmations).state === filterState)
+        .filter((r) => filterState === "all" || deriveGraphConfirmation(r.confirmations).confirmed === (filterState === "confirmed"))
         .filter((r) => !onlyMismatch || !matchesSchema(r))
         .filter((r) =>
           !q ||
@@ -199,8 +200,8 @@ export function RelationshipsScreen({ active }: { active?: boolean }) {
 
   // ─── 確認（承認） ───
   const targets = useMemo(() => relationships.filter((r) => checkedIds.has(r.id)), [relationships, checkedIds])
-  const canBulkConfirm = targets.some((r) => deriveConfirmationStatus(r.confirmations).state !== "confirmed")
-  const canBulkUnconfirm = targets.some((r) => deriveConfirmationStatus(r.confirmations).state !== "unconfirmed")
+  const canBulkConfirm = targets.some((r) => !deriveGraphConfirmation(r.confirmations).confirmed)
+  const canBulkUnconfirm = targets.some((r) => deriveGraphConfirmation(r.confirmations).confirmed)
 
   const applyConfirmations = (updated: (Relationship | null)[]) => {
     const ok = updated.filter((r): r is Relationship => r !== null)
@@ -228,20 +229,15 @@ export function RelationshipsScreen({ active }: { active?: boolean }) {
     }
   }
 
-  const handleConfirm = async (confirmerName: string) => {
+  const handleConfirm = async () => {
     setConfirming(true)
     try {
       const updated = await Promise.all(
         targets.map((r) =>
-          fetch(`/api/relationships/${r.id}/confirmations`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ confirmerName }),
-          }).then((res) => (res.ok ? res.json() : null)),
+          fetch(`/api/relationships/${r.id}/confirmations`, { method: "POST" }).then((res) => (res.ok ? res.json() : null)),
         ),
       )
       applyConfirmations(updated)
-      setShowConfirm(false)
     } finally {
       setConfirming(false)
     }
@@ -315,10 +311,9 @@ export function RelationshipsScreen({ active }: { active?: boolean }) {
             <span className="shrink-0 text-muted-foreground">表示フィルター：</span>
             {([
               { key: "all", label: "全て" },
-              { key: "confirmed", label: "確認済み" },
-              { key: "confirmed_edited", label: "確認済み*" },
-              { key: "unconfirmed", label: "未確認" },
-            ] as { key: "all" | ConfirmationState; label: string }[]).map((opt) => (
+              { key: "confirmed", label: "確認：済" },
+              { key: "unconfirmed", label: "確認：未" },
+            ] as { key: "all" | ConfirmFilter; label: string }[]).map((opt) => (
               <button key={opt.key} type="button"
                 className={cn(
                   "shrink-0 whitespace-nowrap rounded-full border px-2.5 py-0.5 transition-colors",
@@ -350,8 +345,9 @@ export function RelationshipsScreen({ active }: { active?: boolean }) {
               <span className="text-muted-foreground">{checkedIds.size}件を：</span>
               {canBulkConfirm && (
                 <Button size="sm" variant="outline" className="h-7 gap-1.5 bg-transparent"
-                  onClick={() => setShowConfirm(true)}>
-                  <CheckCircle2 className="h-3.5 w-3.5" />確認する
+                  onClick={handleConfirm} disabled={confirming}>
+                  {confirming ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <CheckCircle2 className="h-3.5 w-3.5" />}
+                  確認する
                 </Button>
               )}
               {canBulkUnconfirm && (
@@ -394,6 +390,7 @@ export function RelationshipsScreen({ active }: { active?: boolean }) {
                       {/* 縦スクロールしても見出しは残す */}
                       <TableRow className="bg-muted hover:bg-muted [&>th]:sticky [&>th]:top-0 [&>th]:z-10 [&>th]:bg-muted">
                         <TableHead className="w-8" />
+                        <TableHead className="w-12 font-semibold text-foreground">確認</TableHead>
                         <TableHead className="w-10">
                           <input type="checkbox" aria-label="表示中のリレーションシップをすべて選択"
                             checked={rows.length > 0 && rows.every((r) => checkedIds.has(r.id))}
@@ -408,12 +405,11 @@ export function RelationshipsScreen({ active }: { active?: boolean }) {
                         <TableHead className="font-semibold text-foreground">リレーションシップタイプ</TableHead>
                         <TableHead className="font-semibold text-foreground">終点ノード(B)</TableHead>
                         <TableHead className="w-20 font-semibold text-foreground">条件有無</TableHead>
-                        <TableHead className="w-32 font-semibold text-foreground">登録確認</TableHead>
                       </TableRow>
                     </TableHeader>
                     <TableBody>
                       {rows.map((r) => {
-                        const status = deriveConfirmationStatus(r.confirmations)
+                        const status = deriveGraphConfirmation(r.confirmations)
                         const ok = matchesSchema(r)
                         return (
                           <DragRow key={r.id} id={r.id} label={r.startNodeName} enabled={canReorder}
@@ -424,6 +420,9 @@ export function RelationshipsScreen({ active }: { active?: boolean }) {
                                 : "hover:bg-muted/50",
                             )}
                             onClick={() => setSelectedId(r.id)}>
+                            <TableCell className="align-top">
+                              <GraphConfirmationBadge status={status} />
+                            </TableCell>
                             <TableCell className="align-top" onClick={(e) => e.stopPropagation()}>
                               <input type="checkbox" aria-label={`${r.startNodeName}のリレーションシップを選択`}
                                 checked={checkedIds.has(r.id)}
@@ -454,9 +453,6 @@ export function RelationshipsScreen({ active }: { active?: boolean }) {
                                 const n = conditionSetsOf(r).length
                                 return n === 0 ? null : n === 1 ? "あり" : `あり（${n}セット）`
                               })()}
-                            </TableCell>
-                            <TableCell className="align-top">
-                              <ConfirmationBadge state={status.state} latestConfirm={status.latestConfirm} />
                             </TableCell>
                           </DragRow>
                         )
@@ -509,10 +505,6 @@ export function RelationshipsScreen({ active }: { active?: boolean }) {
         </DialogContent>
       </Dialog>
 
-      <ConfirmDialog open={showConfirm} onOpenChange={setShowConfirm}
-        title="リレーションシップを確認"
-        description={`${checkedIds.size}件のリレーションシップに確認レコードを追加します。`}
-        submitting={confirming} onSubmit={handleConfirm} />
     </div>
   )
 }

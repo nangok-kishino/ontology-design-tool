@@ -20,18 +20,13 @@ import { SectionHeader } from "@/components/section-header"
 import { GroupManagerDialog, useGroups } from "@/components/group-manager"
 import { GroupBoard, ViewToggle, type BoardItem, type BoardViewMode, type ReorderUpdate } from "@/components/group-board"
 import { DragRow, DropRow, ListDndContext } from "@/components/list-dnd"
-import { ConfirmationBadge } from "@/components/confirmation-badge"
-import { ConfirmDialog } from "@/components/confirm-dialog"
-import { ConfirmationSummary } from "@/components/confirmation-summary"
 import { SynonymInput } from "@/components/synonym-input"
 import { PropertySection, type PropertySectionHandle } from "@/components/property-section"
 import { cn } from "@/lib/utils"
 import { UNGROUPED, nextOrder, placeAt, reorderUpdates, sortByOrder, sortGroups } from "@/lib/organize"
-import { deriveConfirmationStatus, type ConfirmationState } from "@/lib/confirmation"
-import { LABEL_FIELD_LABEL } from "@/lib/graph-confirmation"
 import type { Label, PropertyDef } from "@/lib/graph-types"
 import {
-  CheckCircle2, ChevronDown, ChevronRight, FileText, Info, Loader2, Lock, Plus, Tags, Trash2, X,
+  ChevronDown, ChevronRight, FileText, Info, Loader2, Lock, Plus, Tags, Trash2,
 } from "lucide-react"
 import { useProject } from "@/app/project-context"
 
@@ -72,11 +67,7 @@ export function LabelsScreen({ initialSelectedId, active }: { initialSelectedId?
   const [collapsedGroupKeys, setCollapsedGroupKeys] = useState<Set<string>>(new Set())
 
   // 確認（承認）
-  const [filterState, setFilterState] = useState<"all" | ConfirmationState>("all")
   const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set())
-  const [showConfirm, setShowConfirm] = useState(false)
-  const [confirming, setConfirming] = useState(false)
-  const [unconfirming, setUnconfirming] = useState(false)
 
   // 追加ダイアログ
   const [showAdd, setShowAdd] = useState(false)
@@ -158,12 +149,9 @@ export function LabelsScreen({ initialSelectedId, active }: { initialSelectedId?
     [knownGroupIds],
   )
 
-  const visible = useMemo(() => {
-    if (filterState === "all") return labels
-    return labels.filter((l) => deriveConfirmationStatus(l.confirmations).state === filterState)
-  }, [labels, filterState])
+  const visible = labels
 
-  const canReorder = filterState === "all" && viewMode === "list"
+  const canReorder = viewMode === "list"
 
   const listRows = useMemo<ListRow[]>(() => {
     const buckets = new Map<string, Label[]>()
@@ -347,8 +335,6 @@ export function LabelsScreen({ initialSelectedId, active }: { initialSelectedId?
 
   // ─── 確認（承認） ───
   const targets = useMemo(() => labels.filter((l) => checkedIds.has(l.id)), [labels, checkedIds])
-  const canBulkConfirm = targets.some((l) => deriveConfirmationStatus(l.confirmations).state !== "confirmed")
-  const canBulkUnconfirm = targets.some((l) => deriveConfirmationStatus(l.confirmations).state !== "unconfirmed")
   // 予約ラベルは削除できないので、まとめて消す対象からも外す
   const deletableTargets = useMemo(() => targets.filter((l) => !l.system), [targets])
   const bulkDeleteNodeCount = useMemo(
@@ -372,43 +358,6 @@ export function LabelsScreen({ initialSelectedId, active }: { initialSelectedId?
       fetchLabels()
     } finally {
       setBulkDeleting(false)
-    }
-  }
-
-  const handleConfirm = async (confirmerName: string) => {
-    setConfirming(true)
-    try {
-      const updated = await Promise.all(
-        targets.map((l) =>
-          fetch(`/api/labels/${l.id}/confirmations`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ confirmerName }),
-          }).then((r) => (r.ok ? r.json() : null)),
-        ),
-      )
-      const byId = new Map(updated.filter(Boolean).map((l: Label) => [l.id, l]))
-      setLabels((prev) => prev.map((l) => byId.get(l.id) ?? l))
-      setShowConfirm(false)
-      setCheckedIds(new Set())
-    } finally {
-      setConfirming(false)
-    }
-  }
-
-  const handleUnconfirm = async () => {
-    setUnconfirming(true)
-    try {
-      const updated = await Promise.all(
-        targets.map((l) =>
-          fetch(`/api/labels/${l.id}/confirmations`, { method: "DELETE" }).then((r) => (r.ok ? r.json() : null)),
-        ),
-      )
-      const byId = new Map(updated.filter(Boolean).map((l: Label) => [l.id, l]))
-      setLabels((prev) => prev.map((l) => byId.get(l.id) ?? l))
-      setCheckedIds(new Set())
-    } finally {
-      setUnconfirming(false)
     }
   }
 
@@ -445,49 +394,9 @@ export function LabelsScreen({ initialSelectedId, active }: { initialSelectedId?
             </Button>
           </div>
 
-          <div className="flex items-center gap-2 px-6 pb-3 text-xs">
-            <span className="shrink-0 text-muted-foreground">表示フィルター：</span>
-            {([
-              { key: "all", label: "全て" },
-              { key: "confirmed", label: "確認済み" },
-              { key: "confirmed_edited", label: "確認済み*" },
-              { key: "unconfirmed", label: "未確認" },
-            ] as { key: "all" | ConfirmationState; label: string }[]).map((opt) => (
-              <button
-                key={opt.key}
-                type="button"
-                className={cn(
-                  "shrink-0 whitespace-nowrap rounded-full border px-2.5 py-0.5 transition-colors",
-                  filterState === opt.key
-                    ? "border-indigo-400 bg-indigo-100 text-indigo-800 dark:border-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-200"
-                    : "border-border text-muted-foreground hover:bg-muted",
-                )}
-                onClick={() => setFilterState(opt.key)}
-              >
-                {opt.label}
-              </button>
-            ))}
-            {!canReorder && viewMode === "list" && (
-              <span className="text-muted-foreground">（絞り込み中は並べ替えできません）</span>
-            )}
-          </div>
-
-          {checkedIds.size > 0 && (canBulkConfirm || canBulkUnconfirm) && (
+          {checkedIds.size > 0 && (
             <div className="flex items-center gap-2 px-6 pb-3 text-xs">
               <span className="text-muted-foreground">{checkedIds.size}件を：</span>
-              {canBulkConfirm && (
-                <Button size="sm" variant="outline" className="h-7 gap-1.5 bg-transparent"
-                  onClick={() => setShowConfirm(true)}>
-                  <CheckCircle2 className="h-3.5 w-3.5" />確認する
-                </Button>
-              )}
-              {canBulkUnconfirm && (
-                <Button size="sm" variant="outline" className="h-7 gap-1.5 bg-transparent"
-                  onClick={handleUnconfirm} disabled={unconfirming}>
-                  {unconfirming ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <X className="h-3.5 w-3.5" />}
-                  確認を取り消す
-                </Button>
-              )}
               {deletableTargets.length > 0 && (
                 <Button size="sm" variant="outline"
                   className="h-7 gap-1.5 bg-transparent text-muted-foreground hover:text-destructive"
@@ -547,7 +456,6 @@ export function LabelsScreen({ initialSelectedId, active }: { initialSelectedId?
                         </TableHead>
                         <TableHead className="font-semibold text-foreground">ラベル名</TableHead>
                         <TableHead className="w-20 font-semibold text-foreground">利用数</TableHead>
-                        <TableHead className="w-32 font-semibold text-foreground">登録確認</TableHead>
                       </TableRow>
                     </TableHeader>
                     <TableBody>
@@ -556,7 +464,7 @@ export function LabelsScreen({ initialSelectedId, active }: { initialSelectedId?
                           return (
                             <DropRow key={row.key} id={row.key} enabled={canReorder}
                               className="bg-muted/40 hover:bg-muted/40">
-                              <TableCell colSpan={5} className="py-1.5">
+                              <TableCell colSpan={4} className="py-1.5">
                                 <button
                                   type="button"
                                   aria-label={`${row.name}を${collapsedGroupKeys.has(row.groupKey) ? "開く" : "閉じる"}`}
@@ -577,7 +485,6 @@ export function LabelsScreen({ initialSelectedId, active }: { initialSelectedId?
                           )
                         }
                         const l = row.label
-                        const status = deriveConfirmationStatus(l.confirmations)
                         const isSel = selectedId === l.id
                         return (
                           <DragRow
@@ -617,9 +524,6 @@ export function LabelsScreen({ initialSelectedId, active }: { initialSelectedId?
                             <TableCell className="text-sm text-muted-foreground">
                               {nodeCounts[l.id] ?? 0}
                             </TableCell>
-                            <TableCell>
-                              <ConfirmationBadge state={status.state} latestConfirm={status.latestConfirm} />
-                            </TableCell>
                           </DragRow>
                         )
                       })}
@@ -639,7 +543,6 @@ export function LabelsScreen({ initialSelectedId, active }: { initialSelectedId?
                 <SectionHeader icon={FileText} title="基本情報" />
                 <div className="space-y-3">
                   <div className="space-y-1 text-xs text-muted-foreground">
-                    <ConfirmationSummary events={selected.confirmations} fieldLabels={LABEL_FIELD_LABEL} />
                     <p>登録日 {formatDateTime(selected.createdAt)}{selected.createdBy ? `（${selected.createdBy}）` : ""}</p>
                     <p>更新日 {formatDateTime(selected.updatedAt)}{selected.updatedBy ? `（${selected.updatedBy}）` : ""}</p>
                     <p>このラベルが付いているノード {nodeCounts[selected.id] ?? 0}件</p>
@@ -850,15 +753,6 @@ export function LabelsScreen({ initialSelectedId, active }: { initialSelectedId?
           </DialogFooter>
         </DialogContent>
       </Dialog>
-
-      <ConfirmDialog
-        open={showConfirm}
-        onOpenChange={setShowConfirm}
-        title="ラベルを確認"
-        description={`${checkedIds.size}件のラベルに確認レコードを追加します。`}
-        submitting={confirming}
-        onSubmit={handleConfirm}
-      />
 
       {currentProject && (
         <GroupManagerDialog

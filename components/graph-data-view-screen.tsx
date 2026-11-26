@@ -34,7 +34,7 @@ import { CheckCard, toggleKey } from "@/components/check-card"
 import { cn } from "@/lib/utils"
 import { normalizeName } from "@/lib/normalize"
 import { sortByOrder } from "@/lib/organize"
-import { deriveConfirmationStatus } from "@/lib/confirmation"
+import { deriveGraphConfirmation } from "@/lib/graph-confirmation"
 import { relTypeAllows } from "@/lib/graph-types"
 import { runChecks, type GraphData } from "@/lib/graph-cypher"
 import { useProject } from "@/app/project-context"
@@ -227,8 +227,8 @@ export function GraphDataViewScreen({ active }: { active?: boolean }) {
     return buildBundles(
       shown,
       (r) => ({
-        // 未確認のものは点線、スキーマに無い組み合わせは黄色
-        dashed: deriveConfirmationStatus(r.confirmations).state === "unconfirmed",
+        // 確認が「未」のものは点線、スキーマに無い組み合わせは黄色
+        dashed: !deriveGraphConfirmation(r.confirmations).confirmed,
         warn: !matchesSchema(r),
       }),
     )
@@ -497,12 +497,12 @@ export function GraphDataViewScreen({ active }: { active?: boolean }) {
                       <span className="flex items-center gap-1">
                         <svg width="20" height="6" aria-hidden className="text-muted-foreground">
                           <line x1="0" y1="3" x2="20" y2="3" stroke="currentColor" strokeWidth="1.5" />
-                        </svg>確認済み
+                        </svg>確認：済
                       </span>
                       <span className="flex items-center gap-1">
                         <svg width="20" height="6" aria-hidden className="text-muted-foreground">
                           <line x1="0" y1="3" x2="20" y2="3" stroke="currentColor" strokeWidth="1.5" strokeDasharray="4 3" />
-                        </svg>未確認
+                        </svg>確認：未
                       </span>
                       <span>束ねているのは、左右のノードがすべての組み合わせで繋がっているものだけです</span>
                     </span>

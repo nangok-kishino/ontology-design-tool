@@ -10,10 +10,10 @@ const CONTAINER = CONTAINERS.relationships
 export async function POST(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   try {
     const { id } = await params
-    const body = await request.json().catch(() => ({}))
-    const confirmerName = typeof body.confirmerName === "string" ? body.confirmerName.trim() : ""
-    if (!confirmerName) {
-      return NextResponse.json({ error: "確認者名を入力してください" }, { status: 400 })
+    // 確認した人はログインのメールアドレスで記録する（入力はさせない）
+    const actor = getPrincipalName(request)
+    if (!actor) {
+      return NextResponse.json({ error: "ログイン情報が見つかりません。ログインし直してください" }, { status: 401 })
     }
     const container = await getContainer(CONTAINER)
     const { resource: existing } = await container.item(id, id).read<Relationship>()
@@ -22,7 +22,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     if ("error" in access) return access.error
     const updated: Relationship = {
       ...existing,
-      confirmations: appendConfirmEvent(existing.confirmations, getPrincipalName(request), confirmerName),
+      confirmations: appendConfirmEvent(existing.confirmations, actor, actor),
     }
     const { resource } = await container.item(id, id).replace(updated)
     return NextResponse.json(resource)

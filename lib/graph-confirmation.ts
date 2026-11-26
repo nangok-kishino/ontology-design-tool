@@ -1,7 +1,8 @@
 // 新モデル（ラベル／リレーションシップタイプ／ノード／リレーションシップ）の
 // 確認履歴まわり。派生状態の判定そのものは lib/confirmation.ts を使い回す。
 
-import type { Label, LabelPair, RelationshipType } from "./graph-types"
+import type { ConfirmationEvent, Label, LabelPair, RelationshipType } from "./graph-types"
+import { deriveConfirmationStatus } from "./confirmation"
 
 // ラベル編集で確認履歴の [edit] を積むべきフィールドを比較。
 // 対象: 名前(name)・英名(nameEn)・同義語(synonyms)・説明(description)
@@ -38,4 +39,20 @@ export function diffRelTypeFields(before: RelationshipType, after: RelationshipT
   if (beforePairs !== afterPairs) changed.push("labelPairs")
   if (JSON.stringify(before.conditions ?? []) !== JSON.stringify(after.conditions ?? [])) changed.push("conditions")
   return changed
+}
+
+// ─── グラフデータ（ノード／リレーションシップ）の確認：未／済の2状態 ───
+// 確認したあとに編集されたら「未」に戻す（確認したときの内容のままのものだけ「済」）。
+// 記録（confirm / unconfirm / edit）はそのまま積み、判定だけを2状態にまとめる。
+export type GraphConfirmation = {
+  confirmed: boolean
+  // confirmed のとき、最後に確認した日時と確認した人（ログインのメールアドレス）
+  at?: string
+  by?: string
+}
+
+export function deriveGraphConfirmation(events: ConfirmationEvent[] | undefined): GraphConfirmation {
+  const status = deriveConfirmationStatus(events)
+  if (status.state !== "confirmed" || !status.latestConfirm) return { confirmed: false }
+  return { confirmed: true, at: status.latestConfirm.at, by: status.latestConfirm.actor }
 }

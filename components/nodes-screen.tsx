@@ -20,15 +20,13 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { TopBar } from "@/components/top-bar"
 import { Tooltip } from "@/components/ui/tooltip"
 import { SectionHeader } from "@/components/section-header"
-import { ConfirmationBadge } from "@/components/confirmation-badge"
-import { ConfirmDialog } from "@/components/confirm-dialog"
-import { ConfirmationSummary } from "@/components/confirmation-summary"
+import { GraphConfirmationBadge, GraphConfirmationLine } from "@/components/graph-confirmation"
 import { DragRow, ListDndContext } from "@/components/list-dnd"
 import { PropertyValueList, hasMissingRequired } from "@/components/property-section"
 import { cn } from "@/lib/utils"
 import { nextOrder, placeAt, sortByOrder, orderBetween, ORDER_STEP } from "@/lib/organize"
 import { normalizeName } from "@/lib/normalize"
-import { deriveConfirmationStatus, type ConfirmationState } from "@/lib/confirmation"
+import { deriveGraphConfirmation } from "@/lib/graph-confirmation"
 import type { GraphNode, Label, PropertyDef } from "@/lib/graph-types"
 import { NodeNameCheckDialog } from "@/components/node-name-check-dialog"
 import { LabelChip, LabelChips } from "@/components/label-chip"
@@ -41,12 +39,6 @@ import { useListOrder } from "@/components/use-list-order"
 
 const ALL = "__all__"
 const UNLABELED = "__none__"
-
-const NODE_FIELD_LABEL: Record<string, string> = {
-  name: "ノード名",
-  labelIds: "ラベル",
-  properties: "プロパティ",
-}
 
 function formatDateTime(iso: string | undefined): string {
   if (!iso) return "—"
@@ -68,6 +60,9 @@ function nameChecked(n: GraphNode): boolean {
   return (n.status ?? "confirmed") === "confirmed"
 }
 
+// 一覧の「確認」での絞り込み（未／済）
+type ConfirmFilter = "confirmed" | "unconfirmed"
+
 export function NodesScreen({ initialSelectedLabelId, active }: {
   initialSelectedLabelId?: string
   active?: boolean
@@ -84,9 +79,8 @@ export function NodesScreen({ initialSelectedLabelId, active }: {
   const [nameSort, setNameSort] = useState<"none" | "asc" | "desc">("none")
   const [selectedId, setSelectedId] = useState<string | null>(null)
 
-  const [filterState, setFilterState] = useState<"all" | ConfirmationState>("all")
+  const [filterState, setFilterState] = useState<"all" | ConfirmFilter>("all")
   const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set())
-  const [showConfirm, setShowConfirm] = useState(false)
   const [confirming, setConfirming] = useState(false)
   const [unconfirming, setUnconfirming] = useState(false)
 
@@ -186,7 +180,7 @@ export function NodesScreen({ initialSelectedLabelId, active }: {
           : labelFilter === UNLABELED ? (n.labelIds ?? []).length === 0
             : (n.labelIds ?? []).includes(labelFilter),
       )
-      .filter((n) => filterState === "all" || deriveConfirmationStatus(n.confirmations).state === filterState)
+      .filter((n) => filterState === "all" || deriveGraphConfirmation(n.confirmations).confirmed === (filterState === "confirmed"))
       .filter((n) => !q || normalizeName(n.name).includes(q))
   }, [nodes, labelFilter, filterState, query])
 
@@ -433,8 +427,8 @@ export function NodesScreen({ initialSelectedLabelId, active }: {
 
   // ─── 確認（承認） ───
   const targets = useMemo(() => nodes.filter((n) => checkedIds.has(n.id)), [nodes, checkedIds])
-  const canBulkConfirm = targets.some((n) => deriveConfirmationStatus(n.confirmations).state !== "confirmed")
-  const canBulkUnconfirm = targets.some((n) => deriveConfirmationStatus(n.confirmations).state !== "unconfirmed")
+  const canBulkConfirm = targets.some((n) => !deriveGraphConfirmation(n.confirmations).confirmed)
+  const canBulkUnconfirm = targets.some((n) => deriveGraphConfirmation(n.confirmations).confirmed)
 
   const applyConfirmations = (updated: (GraphNode | null)[]) => {
     const ok = updated.filter((n): n is GraphNode => n !== null)
@@ -443,20 +437,15 @@ export function NodesScreen({ initialSelectedLabelId, active }: {
     setCheckedIds(new Set())
   }
 
-  const handleConfirm = async (confirmerName: string) => {
+  const handleConfirm = async () => {
     setConfirming(true)
     try {
       const updated = await Promise.all(
         targets.map((n) =>
-          fetch(`/api/nodes/${n.id}/confirmations`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ confirmerName }),
-          }).then((r) => (r.ok ? r.json() : null)),
+          fetch(`/api/nodes/${n.id}/confirmations`, { method: "POST" }).then((r) => (r.ok ? r.json() : null)),
         ),
       )
       applyConfirmations(updated)
-      setShowConfirm(false)
     } finally {
       setConfirming(false)
     }
@@ -609,10 +598,9 @@ export function NodesScreen({ initialSelectedLabelId, active }: {
             <span className="shrink-0 text-muted-foreground">表示フィルター：</span>
             {([
               { key: "all", label: "全て" },
-              { key: "confirmed", label: "確認済み" },
-              { key: "confirmed_edited", label: "確認済み*" },
-              { key: "unconfirmed", label: "未確認" },
-            ] as { key: "all" | ConfirmationState; label: string }[]).map((opt) => (
+              { key: "confirmed", label: "確認：済" },
+              { key: "unconfirmed", label: "確認：未" },
+            ] as { key: "all" | ConfirmFilter; label: string }[]).map((opt) => (
               <button key={opt.key} type="button"
                 className={cn(
                   "shrink-0 whitespace-nowrap rounded-full border px-2.5 py-0.5 transition-colors",
@@ -636,8 +624,9 @@ export function NodesScreen({ initialSelectedLabelId, active }: {
               <span className="text-muted-foreground">{checkedIds.size}件を：</span>
               {canBulkConfirm && (
                 <Button size="sm" variant="outline" className="h-7 gap-1.5 bg-transparent"
-                  onClick={() => setShowConfirm(true)}>
-                  <CheckCircle2 className="h-3.5 w-3.5" />確認する
+                  onClick={handleConfirm} disabled={confirming}>
+                  {confirming ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <CheckCircle2 className="h-3.5 w-3.5" />}
+                  確認する
                 </Button>
               )}
               {canBulkUnconfirm && (
@@ -680,6 +669,7 @@ export function NodesScreen({ initialSelectedLabelId, active }: {
                       {/* 縦スクロールしても見出しは残す */}
                       <TableRow className="bg-muted hover:bg-muted [&>th]:sticky [&>th]:top-0 [&>th]:z-10 [&>th]:bg-muted">
                         <TableHead className="w-8" />
+                        <TableHead className="w-12 font-semibold text-foreground">確認</TableHead>
                         <TableHead className="w-10">
                           <input type="checkbox" aria-label="表示中のノードをすべて選択"
                             checked={rows.length > 0 && rows.every((n) => checkedIds.has(n.id))}
@@ -708,12 +698,11 @@ export function NodesScreen({ initialSelectedLabelId, active }: {
                           </TableHead>
                         ))}
                         <TableHead className="w-20 font-semibold text-foreground">名寄せ</TableHead>
-                        <TableHead className="w-32 font-semibold text-foreground">登録確認</TableHead>
                       </TableRow>
                     </TableHeader>
                     <TableBody>
                       {rows.map((n) => {
-                        const status = deriveConfirmationStatus(n.confirmations)
+                        const status = deriveGraphConfirmation(n.confirmations)
                         return (
                           <DragRow key={n.id} id={n.id} label={n.name} enabled={canReorder}
                             className={cn(
@@ -723,6 +712,9 @@ export function NodesScreen({ initialSelectedLabelId, active }: {
                                 : "hover:bg-muted/50",
                             )}
                             onClick={() => setSelectedId(n.id)}>
+                            <TableCell className="align-top">
+                              <GraphConfirmationBadge status={status} />
+                            </TableCell>
                             <TableCell className="align-top" onClick={(e) => e.stopPropagation()}>
                               <input type="checkbox" aria-label={`${n.name}を選択`}
                                 checked={checkedIds.has(n.id)}
@@ -744,9 +736,6 @@ export function NodesScreen({ initialSelectedLabelId, active }: {
                                 {nameChecked(n) ? "済" : "未"}
                               </Badge>
                             </TableCell>
-                            <TableCell className="align-top">
-                              <ConfirmationBadge state={status.state} latestConfirm={status.latestConfirm} />
-                            </TableCell>
                           </DragRow>
                         )
                       })}
@@ -766,7 +755,7 @@ export function NodesScreen({ initialSelectedLabelId, active }: {
                 <SectionHeader icon={FileText} title="基本情報" />
                 <div className="space-y-3">
                   <div className="space-y-1 text-xs text-muted-foreground">
-                    <ConfirmationSummary events={selected.confirmations} fieldLabels={NODE_FIELD_LABEL} />
+                    <GraphConfirmationLine status={deriveGraphConfirmation(selected.confirmations)} />
                     <p>登録日 {formatDateTime(selected.registeredAt)}{selected.registeredBy ? `（${selected.registeredBy}）` : ""}</p>
                     <p>更新日 {formatDateTime(selected.updatedAt)}{selected.updatedBy ? `（${selected.updatedBy}）` : ""}</p>
                     <p>名寄せチェック {nameChecked(selected) ? "済" : "未"}</p>
@@ -935,10 +924,6 @@ export function NodesScreen({ initialSelectedLabelId, active }: {
         </DialogContent>
       </Dialog>
 
-      <ConfirmDialog open={showConfirm} onOpenChange={setShowConfirm}
-        title="ノードを確認"
-        description={`${checkedIds.size}件のノードに確認レコードを追加します。`}
-        submitting={confirming} onSubmit={handleConfirm} />
 
       <NodeNameCheckDialog
         open={showNameCheck}
