@@ -10,6 +10,7 @@
 import { useEffect, useMemo, useState } from "react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
+import { Textarea } from "@/components/ui/textarea"
 import { Label as FieldLabel } from "@/components/ui/label"
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
@@ -141,6 +142,8 @@ export function RelationshipAddDialog({
   const [newTypeId, setNewTypeId] = useState("")
   const [newEndId, setNewEndId] = useState("")
   const [restrictToSchema, setRestrictToSchema] = useState(true)
+  const [newSource, setNewSource] = useState("")
+  const [newEvidence, setNewEvidence] = useState("")
   const [adding, setAdding] = useState(false)
   const [addError, setAddError] = useState<string | null>(null)
   // 連続追加で、このダイアログを開いてから登録したもの（作業の控え）
@@ -150,6 +153,7 @@ export function RelationshipAddDialog({
     if (!open) return
     setNewStartId(""); setNewTypeId(initialTypeId ?? ""); setNewEndId("")
     setRestrictToSchema(true); setAddError(null); setAddedLabels([])
+    setNewSource(""); setNewEvidence("")
   }, [open, initialTypeId])
 
   const nodeById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes])
@@ -190,6 +194,8 @@ export function RelationshipAddDialog({
         body: JSON.stringify({
           projectId,
           startNodeId: newStartId, relTypeId: newTypeId, endNodeId: newEndId,
+          sourceDocName: newSource.trim() || undefined,
+          evidence: newEvidence.trim() || undefined,
           order: nextOrder(relationships),
         }),
       })
@@ -283,6 +289,16 @@ export function RelationshipAddDialog({
                 )}
               </>
             )}
+          </div>
+          <div className="space-y-1.5">
+            <FieldLabel className="text-sm font-medium">出典</FieldLabel>
+            <Input value={newSource} onChange={(e) => setNewSource(e.target.value)} className="h-8"
+              placeholder="文書名・ページなど" />
+          </div>
+          <div className="space-y-1.5">
+            <FieldLabel className="text-sm font-medium">根拠</FieldLabel>
+            <Textarea rows={2} value={newEvidence} onChange={(e) => setNewEvidence(e.target.value)}
+              placeholder="文書中の根拠となる記述など" />
           </div>
           {duplicate && (
             <p className="text-xs text-amber-600 dark:text-amber-500">この組み合わせは登録済みです。始点ノード(A)か終点ノード(B)を選び直してください。</p>

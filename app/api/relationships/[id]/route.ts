@@ -20,6 +20,7 @@ function diffFields(before: Relationship, after: Relationship): string[] {
   if (JSON.stringify(conditionSetsOf(before)) !== JSON.stringify(conditionSetsOf(after))) {
     changed.push("conditions")
   }
+  if ((before.sourceDocName ?? "") !== (after.sourceDocName ?? "")) changed.push("sourceDocName")
   if ((before.evidence ?? "") !== (after.evidence ?? "")) changed.push("evidence")
   return changed
 }
@@ -115,6 +116,7 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
         ? normalizeConditionSets(body.conditionSets)
         : conditionSetsOf(existing),
       conditions: undefined,
+      sourceDocName: typeof body.sourceDocName === "string" ? body.sourceDocName.trim() : existing.sourceDocName,
       evidence: body.evidence !== undefined ? body.evidence : existing.evidence,
       updatedBy: actor,
       updatedAt: new Date().toISOString(),

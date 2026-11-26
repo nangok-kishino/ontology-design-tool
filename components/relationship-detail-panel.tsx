@@ -5,6 +5,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react"
 import { Button } from "@/components/ui/button"
+import { Input } from "@/components/ui/input"
 import { Label as FieldLabel } from "@/components/ui/label"
 import { Textarea } from "@/components/ui/textarea"
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
@@ -63,6 +64,7 @@ export function RelationshipDetailPanel({
   const [editValues, setEditValues] = useState<Record<string, string>>({})
   // 成立条件（条件セットの並び。セットの中は「かつ」、セット同士は「または」）
   const [editConditionSets, setEditConditionSets] = useState<RelationshipConditions[]>([])
+  const [editSource, setEditSource] = useState("")
   const [editEvidence, setEditEvidence] = useState("")
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
@@ -81,6 +83,7 @@ export function RelationshipDetailPanel({
   useEffect(() => {
     setEditValues(selected.properties ?? {})
     setEditConditionSets(conditionSetsOf(selected))
+    setEditSource(selected.sourceDocName ?? "")
     setEditEvidence(selected.evidence ?? "")
     setSaveError(null)
   }, [selected.id])
@@ -150,6 +153,7 @@ export function RelationshipDetailPanel({
   const dirty =
     JSON.stringify(editValues) !== JSON.stringify(selected.properties ?? {}) ||
     JSON.stringify(editConditionSets) !== JSON.stringify(conditionSetsOf(selected)) ||
+    editSource !== (selected.sourceDocName ?? "") ||
     editEvidence !== (selected.evidence ?? "")
 
   const handleSave = async () => {
@@ -162,7 +166,7 @@ export function RelationshipDetailPanel({
       const res = await fetch(`/api/relationships/${selected.id}`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ properties: values, conditionSets: editConditionSets, evidence: editEvidence }),
+        body: JSON.stringify({ properties: values, conditionSets: editConditionSets, sourceDocName: editSource, evidence: editEvidence }),
       })
       if (!res.ok) {
         const err = await res.json().catch(() => ({}))
@@ -258,9 +262,12 @@ export function RelationshipDetailPanel({
                 ノードに上位ラベルを足すか、タイプ側にペアを足してください。
               </p>
             )}
-            {selected.sourceDocName && (
-              <p className="text-xs text-muted-foreground">出典 {selected.sourceDocName}</p>
-            )}
+            {/* 出典・根拠は全リレーションシップ共通の欄。LLM 解析で作ったときは自動で入り、あとから直せる */}
+            <div className="space-y-1.5">
+              <FieldLabel className="text-sm font-medium">出典</FieldLabel>
+              <Input value={editSource} onChange={(e) => setEditSource(e.target.value)} className="h-8"
+                placeholder="文書名・ページなど" />
+            </div>
             <div className="space-y-1.5">
               <FieldLabel className="text-sm font-medium">根拠</FieldLabel>
               <Textarea rows={3} value={editEvidence} onChange={(e) => setEditEvidence(e.target.value)}
