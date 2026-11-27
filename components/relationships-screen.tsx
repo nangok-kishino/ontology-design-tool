@@ -35,6 +35,7 @@ import { useProject } from "@/app/project-context"
 import { useListOrder } from "@/components/use-list-order"
 
 const ALL = "__all__"
+const NO_SOURCE = "__none__"
 
 function toggleIn(set: Set<string>, id: string): Set<string> {
   const next = new Set(set)
@@ -58,6 +59,8 @@ export function RelationshipsScreen({ active }: { active?: boolean }) {
   const [selectedId, setSelectedId] = useState<string | null>(null)
 
   const [typeFilter, setTypeFilter] = useState<string>(ALL)
+  // 出典での絞り込み（ALL＝すべて、NO_SOURCE＝出典が空のもの、それ以外は出典の文字列）
+  const [sourceFilter, setSourceFilter] = useState<string>(ALL)
   const [query, setQuery] = useState("")
   const [filterState, setFilterState] = useState<"all" | ConfirmFilter>("all")
   const [onlyMismatch, setOnlyMismatch] = useState(false)
@@ -105,7 +108,7 @@ export function RelationshipsScreen({ active }: { active?: boolean }) {
   useEffect(() => {
     if (projectLoading) return
     setRelationships([]); setNodes([]); setRelTypes([]); setLabels([]); setPropertyDefs([])
-    setSelectedId(null); setCheckedIds(new Set()); setTypeFilter(ALL)
+    setSelectedId(null); setCheckedIds(new Set()); setTypeFilter(ALL); setSourceFilter(ALL)
     setLoading(!!projectId)
   }, [projectId, projectLoading])
 
@@ -134,12 +137,44 @@ export function RelationshipsScreen({ active }: { active?: boolean }) {
     [relationships, matchesSchema],
   )
 
+  // タイプはリレーションシップタイプ管理と同じ並び（タイプグループの順、その中は手で並べた順）
+  const { ordered: orderedTypes } = useListOrder(relTypes, projectId, "relation", active)
+
+  // ─── 絞り込みの選択肢 ───
+  // タイプは、リレーションシップが1件以上あるものだけを出す（0件のタイプを選んでも何も出ないため）
+  const typeCounts = useMemo(() => {
+    const m = new Map<string, number>()
+    for (const r of relationships) m.set(r.relTypeId, (m.get(r.relTypeId) ?? 0) + 1)
+    return m
+  }, [relationships])
+  const typeOptions = useMemo(() => orderedTypes.filter((t) => typeCounts.has(t.id)), [orderedTypes, typeCounts])
+  // 出典は、登録されているものを名前順に並べる。出典が空のものは「出典なし」でまとめる
+  const sourceOf = (r: Relationship) => r.sourceDocName?.trim() ?? ""
+  const sourceCounts = useMemo(() => {
+    const m = new Map<string, number>()
+    for (const r of relationships) {
+      const s = sourceOf(r) || NO_SOURCE
+      m.set(s, (m.get(s) ?? 0) + 1)
+    }
+    return m
+  }, [relationships])
+  const sourceOptions = useMemo(
+    () => [...sourceCounts.keys()].filter((s) => s !== NO_SOURCE).sort((a, b) => a.localeCompare(b, "ja")),
+    [sourceCounts],
+  )
+  // 選んでいたタイプ・出典が無くなったら（削除・編集で）、すべてに戻す
+  useEffect(() => {
+    if (typeFilter !== ALL && !typeCounts.has(typeFilter)) setTypeFilter(ALL)
+    if (sourceFilter !== ALL && !sourceCounts.has(sourceFilter)) setSourceFilter(ALL)
+  }, [typeCounts, sourceCounts, typeFilter, sourceFilter])
+
   // ─── 一覧 ───
   const rows = useMemo(() => {
     const q = normalizeName(query)
     return sortByOrder(
       relationships
         .filter((r) => typeFilter === ALL || r.relTypeId === typeFilter)
+        .filter((r) => sourceFilter === ALL || (sourceOf(r) || NO_SOURCE) === sourceFilter)
         .filter((r) => filterState === "all" || deriveGraphConfirmation(r.confirmations).confirmed === (filterState === "confirmed"))
         .filter((r) => !onlyMismatch || !matchesSchema(r))
         .filter((r) =>
@@ -149,9 +184,9 @@ export function RelationshipsScreen({ active }: { active?: boolean }) {
           normalizeName(r.relTypeName).includes(q),
         ),
     )
-  }, [relationships, typeFilter, filterState, onlyMismatch, query, matchesSchema])
+  }, [relationships, typeFilter, sourceFilter, filterState, onlyMismatch, query, matchesSchema])
 
-  const canReorder = filterState === "all" && !query && !onlyMismatch && typeFilter === ALL
+  const canReorder = filterState === "all" && !query && !onlyMismatch && typeFilter === ALL && sourceFilter === ALL
 
   // ─── 並べ替え ───
   const applyReorder = useCallback(async (updates: { id: string; order: number }[]) => {
@@ -188,9 +223,6 @@ export function RelationshipsScreen({ active }: { active?: boolean }) {
         : [{ id: ordered[index].id, order: between }],
     )
   }
-
-  // タイプはリレーションシップタイプ管理と同じ並び（タイプグループの順、その中は手で並べた順）
-  const { ordered: orderedTypes } = useListOrder(relTypes, projectId, "relation", active)
 
   // ─── 追加 ───
   const handleCreated = (created: Relationship, keepOpen: boolean) => {
@@ -295,9 +327,25 @@ export function RelationshipsScreen({ active }: { active?: boolean }) {
                 </SelectTrigger>
                 <SelectContent className="max-h-72">
                   <SelectItem value={ALL}>すべてのタイプ</SelectItem>
-                  {orderedTypes.map((t) => (
-                    <SelectItem key={t.id} value={t.id}>{t.name}</SelectItem>
+                  {typeOptions.map((t) => (
+                    <SelectItem key={t.id} value={t.id}>{t.name}（{typeCounts.get(t.id)}）</SelectItem>
                   ))}
+                </SelectContent>
+              </Select>
+              <Select value={sourceFilter} onValueChange={(v) => { if (v) setSourceFilter(v) }}>
+                <SelectTrigger className="h-8 w-56">
+                  <SelectValue>
+                    {sourceFilter === ALL ? "すべての出典" : sourceFilter === NO_SOURCE ? "出典なし" : sourceFilter}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectContent className="max-h-72">
+                  <SelectItem value={ALL}>すべての出典</SelectItem>
+                  {sourceOptions.map((s) => (
+                    <SelectItem key={s} value={s}>{s}（{sourceCounts.get(s)}）</SelectItem>
+                  ))}
+                  {sourceCounts.has(NO_SOURCE) && (
+                    <SelectItem value={NO_SOURCE}>出典なし（{sourceCounts.get(NO_SOURCE)}）</SelectItem>
+                  )}
                 </SelectContent>
               </Select>
             </div>
