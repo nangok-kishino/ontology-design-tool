@@ -18,6 +18,10 @@ type CandidateBase = {
   outcome?: string
   // 根拠となった原文の短い抜き出し
   evidence: string
+  // 登録前に人が直したとき、直した欄の【AIの元の案】。キーは欄の名前。
+  // 一度でも直した欄だけが入る（2回目以降に直しても、元の案は最初のまま残す）。無ければ直していない。
+  // 「元の案に戻す」で、ここの値を書き戻して消す。
+  original?: Record<string, unknown>
 }
 
 // プロパティ定義のデータ型。プロパティ管理の画面と同じ選択肢。
@@ -144,6 +148,17 @@ export type RejectedCandidate = {
 }
 // 1件の保存の上限（Cosmos の 2MB）を超えないよう、残す件数を決めておく
 export const MAX_REJECTED = 500
+
+// 登録前に直せる欄（候補の種類ごと）。サーバはこれ以外の欄の書き換えを受け付けない。
+export const EDITABLE_FIELDS = {
+  labels: ["name", "nameEn", "description"],
+  relTypes: ["name", "nameEn", "description", "source", "target"],
+  properties: ["name", "description", "dataType", "required"],
+  conditionSlots: ["variable", "unit", "description"],
+  nodes: ["name", "labelIds", "suggestedLabelIds", "properties"],
+  relationships: ["start", "end", "relTypeId", "properties", "conditionSets", "evidence"],
+} as const
+export type CandidateKind = keyof typeof EDITABLE_FIELDS
 
 export type ExtractionTargets = { schema: boolean; graph: boolean }
 

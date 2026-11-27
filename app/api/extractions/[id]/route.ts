@@ -1,12 +1,15 @@
 // 解析した1文書の候補。
 //   GET     候補を返す
 //   PATCH   アクションを実行した候補の結果を記録する（登録そのものは各画面と同じ API で済ませてある）
+//           { edit: { kind, id, fields } } で、登録前の候補を直す（直した欄の AI の元の案は original に残す）
+//           { revert: { kind, id } } で、直した候補を AI の元の案に戻す
 //   DELETE  解析結果ごと消す
 
 import { NextRequest, NextResponse } from "next/server"
 import { checkProjectAccess } from "@/lib/project-access"
 import { extractionContainer, withoutText } from "@/lib/llm-analysis-server"
 import type { Extraction } from "@/lib/llm-analysis-types"
+import { applyCandidateEdit } from "@/lib/llm-candidate-edit"
 
 type CandidateUpdate = { id: string; outcome: string; resultLabelId?: string; resultRelTypeId?: string; resultNodeId?: string }
 type Kind = "labels" | "relTypes" | "properties" | "conditionSlots" | "nodes" | "relationships"
@@ -40,6 +43,13 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
     const body = await request.json()
     const r = await load(request, id)
     if ("error" in r) return r.error
+    // 登録前の候補を直す／AI の元の案に戻す
+    if (body?.edit || body?.revert) {
+      const result = applyCandidateEdit(r.resource, body, new Date().toISOString())
+      if (!result.ok) return NextResponse.json({ error: result.error }, { status: result.status })
+      const { resource } = await r.container.item(id, id).replace(result.extraction)
+      return NextResponse.json(withoutText(resource ?? result.extraction))
+    }
     const next: Extraction = { ...r.resource, updatedAt: new Date().toISOString() }
     for (const kind of KINDS) {
       const updates: CandidateUpdate[] = Array.isArray(body?.[kind]) ? body[kind] : []

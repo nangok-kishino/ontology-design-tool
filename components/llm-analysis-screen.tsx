@@ -6,10 +6,12 @@
 //
 // 候補は行ごとにアクションを1つ選び（最初は「見送り」）、タブ下の「○○のアクションを実行」でまとめて反映する。
 // 押した瞬間に登録はしない。見送りのままの行は実行しても一覧に残る（あとで考え直せるように）。登録は各画面と同じ API を通すので、重複チェックや確認履歴も同じに働く。
+// 登録する前に、候補は［修正］で直せる（components/llm-candidate-edit-dialog.tsx）。直した内容は解析結果に保存し、
+// AI の元の案も残すので、見比べたり元に戻したりできる。
 // 登録まわりの考え方は lib/llm-analysis.ts の先頭を参照。
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
-import { AlertTriangle, ArrowLeft, FileText, Loader2, RotateCw, Sparkles, Trash2, UploadCloud } from "lucide-react"
+import { AlertTriangle, ArrowLeft, FileText, Loader2, Pencil, RotateCw, Sparkles, Trash2, UploadCloud } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
@@ -19,7 +21,8 @@ import { cn } from "@/lib/utils"
 import { normalizeName } from "@/lib/normalize"
 import { useProject } from "@/app/project-context"
 import { useListOrder } from "@/components/use-list-order"
-import type { GraphNode, Label, LabelPair, RelationshipType } from "@/lib/graph-types"
+import type { GraphNode, Label, LabelPair, PropertyDef, RelationshipType } from "@/lib/graph-types"
+import { CandidateEditDialog, type EditableCandidate } from "@/components/llm-candidate-edit-dialog"
 import { formatCondition } from "@/lib/relation-conditions"
 import {
   LLM_ANALYSIS_MODEL_LABEL, relTypeNameIssue,
@@ -79,9 +82,10 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
   const [opening, setOpening] = useState(false)
   const [tab, setTab] = useState<Tab>("labels")
   const [actions, setActions] = useState<Record<string, string>>({})
-  const [refEdits, setRefEdits] = useState<Record<string, { source?: LabelRef | null; target?: LabelRef | null }>>({})
-  // 新規登録するときに名前を変えたもの（候補 id → 名前）
+  // 表の中で名前を打ち直している途中のもの（候補 id → 名前）。欄を離れたら解析結果に保存する
   const [nameEdits, setNameEdits] = useState<Record<string, string>>({})
+  // ［修正］で開いている候補
+  const [editing, setEditing] = useState<{ kind: Tab; id: string } | null>(null)
   // ノード候補で、実績から足りないとわかったラベルを付けないことにしたもの（既定は付ける）
   const [skipSuggested, setSkipSuggested] = useState<Record<string, boolean>>({})
   const [rowErrors, setRowErrors] = useState<Record<string, string>>({})
@@ -94,6 +98,7 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
   const [labels, setLabels] = useState<Label[]>([])
   const [relTypes, setRelTypes] = useState<RelationshipType[]>([])
   const [nodes, setNodes] = useState<GraphNode[]>([])
+  const [propertyDefs, setPropertyDefs] = useState<PropertyDef[]>([])
 
   const fetchList = useCallback(async () => {
     if (!projectId) return
@@ -109,14 +114,16 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
 
   const fetchExisting = useCallback(async () => {
     if (!projectId) return
-    const [l, t, n] = await Promise.all([
+    const [l, t, n, p] = await Promise.all([
       fetch(`/api/labels?projectId=${projectId}`).then((r) => r.json()),
       fetch(`/api/relationship-types?projectId=${projectId}`).then((r) => r.json()),
       fetch(`/api/nodes?projectId=${projectId}`).then((r) => r.json()),
+      fetch(`/api/properties?projectId=${projectId}`).then((r) => r.json()),
     ])
     setLabels(Array.isArray(l) ? l : [])
     setRelTypes(Array.isArray(t) ? t : [])
     setNodes(Array.isArray(n) ? n : [])
+    setPropertyDefs(Array.isArray(p) ? p : [])
   }, [projectId])
 
   useEffect(() => {
@@ -129,7 +136,7 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
   }, [active, projectId, fetchList, fetchExisting])
 
   const resetDetailState = () => {
-    setActions({}); setRefEdits({}); setNameEdits({}); setSkipSuggested({}); setRowErrors({}); setDetailError(null); setShowDone(false)
+    setActions({}); setNameEdits({}); setEditing(null); setSkipSuggested({}); setRowErrors({}); setDetailError(null); setShowDone(false)
   }
 
   const openExtraction = async (id: string) => {
@@ -230,8 +237,42 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
   const candLabelIds = (c: NodeCandidate) =>
     skipSuggested[c.id] ? c.labelIds : [...new Set([...c.labelIds, ...(c.suggestedLabelIds ?? [])])]
 
-  const sourceOf = (c: RelTypeCandidate) => (refEdits[c.id]?.source !== undefined ? refEdits[c.id].source! : c.source)
-  const targetOf = (c: RelTypeCandidate) => (refEdits[c.id]?.target !== undefined ? refEdits[c.id].target! : c.target)
+  const sourceOf = (c: RelTypeCandidate) => c.source
+  const targetOf = (c: RelTypeCandidate) => c.target
+
+  // ─── 候補の修正（解析結果に保存する。失敗したらエラーの文言を返す） ───
+  const saveEdit = async (kind: Tab, id: string, fields: Record<string, unknown>): Promise<string | null> => {
+    if (!current) return "解析結果が開かれていません"
+    const res = await fetch(`/api/extractions/${current.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ edit: { kind, id, fields } }),
+    })
+    if (!res.ok) return await readError(res, "修正を保存できませんでした")
+    setCurrent(await res.json())
+    return null
+  }
+  const revertEdit = async (kind: Tab, id: string): Promise<string | null> => {
+    if (!current) return "解析結果が開かれていません"
+    const res = await fetch(`/api/extractions/${current.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ revert: { kind, id } }),
+    })
+    if (!res.ok) return await readError(res, "元に戻せませんでした")
+    setCurrent(await res.json())
+    return null
+  }
+  // 表の中で打ち直した名前を保存する（欄を離れたとき）
+  const commitName = async (c: { id: string; name: string }) => {
+    const draft = nameEdits[c.id]
+    if (draft === undefined) return
+    if (draft.trim() && draft.trim() !== c.name) {
+      const err = await saveEdit(tab, c.id, { name: draft.trim() })
+      if (err) { setRowErrors((prev) => ({ ...prev, [c.id]: err })); return }
+    }
+    setNameEdits((prev) => { const next = { ...prev }; delete next[c.id]; return next })
+  }
 
   const actionOptions = (kind: Tab, c: AnyCandidate): ActionOption[] => {
     if (kind === "properties") return [SKIP, { id: "new", name: "プロパティ登録" }]
@@ -312,7 +353,7 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
         const res = await fetch(`/api/labels/${target.id}`, {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ synonyms: [...(target.synonyms ?? []), c.name] }),
+          body: JSON.stringify({ synonyms: [...(target.synonyms ?? []), nameOf(c)] }),
         })
         if (!res.ok) { errors[c.id] = await readError(res, "同義語を登録できませんでした"); continue }
         latest.set(target.id, await res.json())
@@ -502,11 +543,19 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
   }
 
   // ─── 表示部品 ───
-  const ActionSelect = ({ kind, c }: { kind: Tab; c: { id: string; status: string; outcome?: string } }) => {
-    if (c.status === "done") return <span className="text-xs text-muted-foreground">{c.outcome}</span>
+  const ActionSelect = ({ kind, c }: { kind: Tab; c: { id: string; status: string; outcome?: string; original?: Record<string, unknown> } }) => {
+    const edited = !!c.original && Object.keys(c.original).length > 0
+    if (c.status === "done") {
+      return (
+        <span className="text-xs text-muted-foreground">
+          {c.outcome}{edited && <span className="ml-1 text-sky-700 dark:text-sky-400">（修正して登録）</span>}
+        </span>
+      )
+    }
     const options = actionOptions(kind, c as never)
     const selected = actionOf(c.id)
     return (
+      <div className="space-y-1.5">
       <div className="inline-flex overflow-hidden rounded-md border border-border" role="radiogroup">
         {options.map((o) => (
           <button key={o.id} type="button" role="radio" aria-checked={selected === o.id}
@@ -522,6 +571,18 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
           </button>
         ))}
       </div>
+      <div className="flex items-center gap-2">
+        <Button size="sm" variant="outline" className="h-6 gap-1 bg-transparent px-2 text-xs"
+          disabled={executing} onClick={() => setEditing({ kind, id: c.id })}>
+          <Pencil className="h-3 w-3" />修正
+        </Button>
+        {edited && (
+          <span className="rounded-full border border-sky-300 bg-sky-50 px-1.5 py-0.5 text-[10px] text-sky-800 dark:border-sky-800 dark:bg-sky-950/40 dark:text-sky-200">
+            修正済み
+          </span>
+        )}
+      </div>
+      </div>
     )
   }
 
@@ -535,6 +596,7 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
           disabled={executing}
           aria-label="登録する名前"
           onChange={(e) => setNameEdits((prev) => ({ ...prev, [c.id]: e.target.value }))}
+          onBlur={() => commitName(c)}
         />
       )
     }
@@ -564,6 +626,12 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
   }
   // ラベルの選択肢はラベル管理と同じ並び
   const { ordered: orderedLabels } = useListOrder(labels, projectId, "class", active)
+  // リレーションシップタイプの選択肢も、リレーションシップタイプ管理と同じ並び
+  const { ordered: orderedTypes } = useListOrder(relTypes, projectId, "relation", active)
+  // ［修正］で開いている候補（保存のたびに解析結果を読み直すので、毎回ここから引く）
+  const editingCandidate = editing
+    ? (((current?.[editing.kind] ?? []) as EditableCandidate[]).find((c) => c.id === editing.id && c.status === "pending") ?? null)
+    : null
   const sortedLabels = useMemo(() => orderedLabels.filter((l) => !l.system), [orderedLabels])
   const pendingLabelCands = (current?.labels ?? []).filter((c) => c.status === "pending")
 
@@ -582,7 +650,10 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
           )}
           value={value}
           disabled={executing}
-          onChange={(e) => setRefEdits((prev) => ({ ...prev, [c.id]: { ...prev[c.id], [side]: parseLabelRef(e.target.value) } }))}>
+          onChange={async (e) => {
+            const err = await saveEdit("relTypes", c.id, { [side]: parseLabelRef(e.target.value) })
+            if (err) setRowErrors((prev) => ({ ...prev, [c.id]: err }))
+          }}>
           <option value="">（選んでください）</option>
           <optgroup label="既存ラベル">
             {sortedLabels.map((l) => <option key={l.id} value={`label:${l.id}`}>{l.name}</option>)}
@@ -1098,6 +1169,30 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {editingCandidate && editing && (
+        <CandidateEditDialog
+          key={editingCandidate.id}
+          kind={editing.kind}
+          candidate={editingCandidate}
+          initialLabelIds={editing.kind === "nodes" ? candLabelIds(editingCandidate as NodeCandidate) : undefined}
+          ctx={{
+            labels: sortedLabels, labelName, relTypes: orderedTypes, propertyDefs, nodes,
+            labelCands: current?.labels ?? [], nodeCands: current?.nodes ?? [],
+          }}
+          onClose={() => setEditing(null)}
+          onSave={async (fields) => {
+            const err = await saveEdit(editing.kind, editing.id, fields)
+            if (!err) {
+              // 表の中で打ちかけの名前は、ダイアログで決めた名前に置き換わる
+              setNameEdits((prev) => { const next = { ...prev }; delete next[editing.id]; return next })
+              setRowErrors((prev) => { const next = { ...prev }; delete next[editing.id]; return next })
+            }
+            return err
+          }}
+          onRevert={() => revertEdit(editing.kind, editing.id)}
+        />
+      )}
     </div>
   )
 }
