@@ -11,6 +11,7 @@ import { SchemaViewScreen } from "@/components/schema-view-screen"
 import { GraphDataViewScreen } from "@/components/graph-data-view-screen"
 import { ExportScreen } from "@/components/export-screen"
 import { LlmAnalysisScreen } from "@/components/llm-analysis-screen"
+import { ExtractionEvalScreen } from "@/components/extraction-eval-screen"
 import { ProjectWelcomeScreen } from "@/components/project-welcome-screen"
 import { OntologyInfoScreen } from "@/components/ontology-info-screen"
 import { KnowledgeScopeScreen } from "@/components/knowledge-scope-screen"
@@ -32,7 +33,8 @@ function AppContent() {
   const projectId = currentProject?.id
   useEffect(() => {
     if (!projectId) return
-    setScreen((prev) => (prev === "ontology-info" || prev === "knowledge-scope" ? prev : "llm-analysis"))
+    // 精度検証の画面で検証用コピーに切り替えたときは、その画面のままにする
+    setScreen((prev) => (prev === "ontology-info" || prev === "knowledge-scope" || prev === "extraction-eval" ? prev : "llm-analysis"))
     setInitialSelectId(undefined)
   }, [projectId])
 
@@ -59,6 +61,7 @@ function AppContent() {
         ) : (
           <>
             {slot("llm-analysis", <LlmAnalysisScreen active={screen === "llm-analysis"} />)}
+            {slot("extraction-eval", <ExtractionEvalScreen active={screen === "extraction-eval"} />)}
             {slot("labels", <LabelsScreen initialSelectedId={initialSelectId} active={screen === "labels"} />)}
             {slot("rel-types", <RelationshipTypesScreen initialSelectedId={initialSelectId} active={screen === "rel-types"} />)}
             {slot("label-synonyms", <LabelSynonymsScreen active={screen === "label-synonyms"} />)}

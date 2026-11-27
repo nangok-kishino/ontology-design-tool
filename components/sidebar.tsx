@@ -9,7 +9,7 @@ import {
 import { useProject } from "@/app/project-context"
 import { ProjectSettingsDialog } from "@/components/project-settings-dialog"
 
-export type ScreenId = "llm-analysis" | "labels" | "rel-types" | "label-synonyms" | "schema-view" | "nodes" | "relationships" | "graph-view" | "export" | "knowledge-scope" | "ontology-info"
+export type ScreenId = "llm-analysis" | "extraction-eval" | "labels" | "rel-types" | "label-synonyms" | "schema-view" | "nodes" | "relationships" | "graph-view" | "export" | "knowledge-scope" | "ontology-info"
 
 type NavItem = { id: ScreenId; label: string; ai?: boolean }
 type NavGroup = { label: string; icon: React.ElementType; items: NavItem[] }
@@ -21,6 +21,8 @@ const navGroups: NavGroup[] = [
     icon: Sparkles,
     items: [
       { id: "llm-analysis", label: "LLMによる解析", ai: true },
+      // 一時的な画面。抽出の精度検証が済んだら外す
+      { id: "extraction-eval", label: "抽出の精度検証（一時）", ai: true },
     ],
   },
   {
