@@ -274,6 +274,10 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
     setNameEdits((prev) => { const next = { ...prev }; delete next[c.id]; return next })
   }
 
+  // 同じ名前（正規化して一致）の既存タイプ。あれば、その候補は既存タイプへのペア追加の候補
+  const sameNameType = (c: RelTypeCandidate): RelationshipType | null =>
+    relTypes.find((t) => normalizeName(t.name) === normalizeName(nameOf(c))) ?? null
+
   const actionOptions = (kind: Tab, c: AnyCandidate): ActionOption[] => {
     if (kind === "properties") return [SKIP, { id: "new", name: "プロパティ登録" }]
     if (kind === "conditionSlots") return [SKIP, { id: "add", name: "項目を追加" }]
@@ -283,6 +287,9 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
     }
     if (kind === "relTypes") {
       const t = c as RelTypeCandidate
+      // 同じ名前のタイプが既にある候補は、そのタイプに無い始点・終点のペアを見つけたもの。
+      // 新規タイプとしては作れない（同じ名前のタイプは2つ作らない）ので、ペア追加だけを出す
+      if (sameNameType(t)) return [SKIP, { id: "addPair", name: "既存タイプにペア追加" }]
       return [SKIP, { id: "new", name: "新規タイプ登録" }, ...(t.similarTypeId && typeById.has(t.similarTypeId) ? [{ id: "addPair", name: "既存タイプにペア追加" }] : [])]
     }
     if (kind === "nodes") return [SKIP, { id: "new", name: "新規ノード登録" }]
@@ -396,8 +403,10 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
       }
       if (!src.id || !tgt.id) { errors[c.id] = "始点(A)と終点(B)のラベルを選んでください"; continue }
       const pair = { sourceLabelId: src.id, targetLabelId: tgt.id }
-      if (action === "addPair" && c.similarTypeId) {
-        const type = latest.get(c.similarTypeId)
+      // ペアを足す先：同じ名前の既存タイプがあればそれ、無ければ類似タイプ
+      const addPairTargetId = sameNameType(c)?.id ?? c.similarTypeId
+      if (action === "addPair" && addPairTargetId) {
+        const type = latest.get(addPairTargetId)
         if (!type) { errors[c.id] = "ペアを足す先のタイプが見つかりません"; continue }
         const err = await addPairTo(type, pair)
         if (err) { errors[c.id] = err; continue }
@@ -1004,7 +1013,19 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
                       <td className={tdClass}>{LabelRefSelect({ c, side: "source" })}</td>
                       <td className={tdClass}>{LabelRefSelect({ c, side: "target" })}</td>
                       <td className={tdClass}>
-                        {c.similarTypeId && typeById.has(c.similarTypeId) ? (
+                        {sameNameType(c) ? (
+                          <>
+                            <span className="text-sm text-foreground">{sameNameType(c)!.name}</span>
+                            <span className="mt-0.5 block text-xs text-muted-foreground">
+                              同じ名前の既存タイプです。この始点・終点のペアがまだ無いので、ペアを追加する候補です。
+                            </span>
+                            {(sameNameType(c)!.labelPairs ?? []).length > 0 && (
+                              <span className="mt-1 block text-xs text-muted-foreground">
+                                今あるペア：{(sameNameType(c)!.labelPairs ?? []).map((p) => `${labelName(p.sourceLabelId)}→${labelName(p.targetLabelId)}`).join("、")}
+                              </span>
+                            )}
+                          </>
+                        ) : c.similarTypeId && typeById.has(c.similarTypeId) ? (
                           <>
                             <span className="text-sm text-foreground">{typeById.get(c.similarTypeId)!.name}</span>
                             <span className="mt-0.5 block text-xs text-muted-foreground">{c.similarReason}</span>
