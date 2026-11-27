@@ -4,7 +4,7 @@ import { useEffect, useState } from "react"
 import { useRouter } from "next/navigation"
 import { cn } from "@/lib/utils"
 import {
-  Boxes, FolderOpen, BookOpen, Search, LogOut, Lock, Settings, Sparkles, Tag, Waypoints,
+  Boxes, ChevronsUpDown, FolderOpen, BookOpen, Search, LogOut, Lock, Settings, Sparkles, Tag, Waypoints,
 } from "lucide-react"
 import { useProject } from "@/app/project-context"
 import { ProjectSettingsDialog } from "@/components/project-settings-dialog"
@@ -87,46 +87,34 @@ export function Sidebar({
 
       {/* プロジェクト表示 */}
       <div className="px-3 pb-3">
-        <div className="mb-1 flex items-center justify-between px-2">
-          <p className="text-[10px] font-semibold uppercase tracking-widest text-zinc-400">
-            プロジェクト
-          </p>
-          {currentProject && (
-            <button
-              onClick={clearCurrentProject}
-              className="text-[11px] text-zinc-400 transition-colors hover:text-zinc-100"
-            >
-              変更
-            </button>
-          )}
-        </div>
+        <p className="mb-1 px-2 text-[10px] font-semibold uppercase tracking-widest text-zinc-400">
+          プロジェクト
+        </p>
         {currentProject ? (
-          <div className="flex items-center justify-between rounded-md px-2 py-2">
-            <div className="flex min-w-0 items-center gap-1.5">
-              <FolderOpen className="h-3.5 w-3.5 shrink-0 text-zinc-300" />
-              <span className="truncate text-sm font-medium text-zinc-100">{currentProject.name}</span>
-              {currentProject.allowedDomains && currentProject.allowedDomains.length > 0 && (
-                <Lock className="h-3 w-3 shrink-0 text-zinc-400" aria-label="限定公開プロジェクト" />
-              )}
-            </div>
-            <button
-              onClick={() => setShowProjectSettings(true)}
-              aria-label="プロジェクト設定"
-              className="ml-2 shrink-0 rounded p-1 text-zinc-400 transition-colors hover:bg-white/5 hover:text-zinc-100"
-            >
-              <Settings className="h-3.5 w-3.5" />
-            </button>
-          </div>
+          // 行全体が切り替えボタン。押すとプロジェクト一覧に戻る
+          <button
+            onClick={clearCurrentProject}
+            title="クリックしてプロジェクトを切り替え"
+            className="flex w-full items-center gap-1.5 rounded-md border border-white/10 bg-white/[0.04] px-2 py-2 text-left transition-colors hover:border-white/20 hover:bg-white/[0.08]"
+          >
+            <FolderOpen className="h-3.5 w-3.5 shrink-0 text-zinc-300" />
+            <span className="min-w-0 flex-1 truncate text-sm font-medium text-zinc-100">{currentProject.name}</span>
+            {currentProject.allowedDomains && currentProject.allowedDomains.length > 0 && (
+              <Lock className="h-3 w-3 shrink-0 text-zinc-400" aria-label="限定公開プロジェクト" />
+            )}
+            <ChevronsUpDown className="h-3.5 w-3.5 shrink-0 text-zinc-400" aria-hidden />
+          </button>
         ) : loading ? (
           // プロジェクト一覧の読み込み中は「未選択」を出さない
           <div className="h-9" />
         ) : (
           <button
             onClick={() => onNavigate("llm-analysis")}
-            className="flex w-full items-center gap-2 rounded-md px-2 py-2 text-left transition-colors hover:bg-white/5"
+            className="flex w-full items-center gap-1.5 rounded-md border border-white/10 bg-white/[0.04] px-2 py-2 text-left transition-colors hover:border-white/20 hover:bg-white/[0.08]"
           >
             <FolderOpen className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
-            <span className="text-sm text-zinc-500">未選択</span>
+            <span className="flex-1 text-sm text-zinc-500">未選択</span>
+            <ChevronsUpDown className="h-3.5 w-3.5 shrink-0 text-zinc-500" aria-hidden />
           </button>
         )}
       </div>
@@ -178,9 +166,28 @@ export function Sidebar({
         </>
       )}
 
-      {/* 知見の検索について・オントロジーについて（常時表示・下部固定） */}
+      {/* プロジェクト設定（選択時のみ）・知見の検索について・オントロジーについて（下部固定） */}
       <div className={cn("mx-3 border-t border-white/[0.06]", !currentProject && "mt-auto")} />
       <div className="space-y-0.5 px-3 py-3">
+        {currentProject && (
+          <button
+            onClick={() => setShowProjectSettings(true)}
+            className={cn(
+              "flex w-full items-center gap-2.5 rounded-md px-2.5 py-2 text-sm transition-colors",
+              showProjectSettings
+                ? "bg-white/10 font-medium text-white"
+                : "text-zinc-300 hover:bg-white/5 hover:text-white",
+            )}
+          >
+            <Settings
+              className={cn(
+                "h-4 w-4 shrink-0",
+                showProjectSettings ? "text-indigo-400" : "text-zinc-400",
+              )}
+            />
+            <span>プロジェクト設定</span>
+          </button>
+        )}
         <button
           onClick={() => onNavigate("knowledge-scope")}
           className={cn(
