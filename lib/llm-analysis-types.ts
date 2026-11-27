@@ -4,6 +4,8 @@
 // 実行するまで「pending」のまま残り、実行したら「done」と結果（outcome）を記録する。
 // 自動で登録・名寄せすることはない（名寄せの原則：人の承認なしに既存データを変えない）。
 
+import type { ConditionValue, PropertyRequired, RelationshipConditions } from "@/lib/graph-types"
+
 export const LLM_ANALYSIS_MODEL = "claude-opus-5-5"
 export const LLM_ANALYSIS_MODEL_LABEL = "Claude Opus 5.5"
 
@@ -18,10 +20,16 @@ type CandidateBase = {
   evidence: string
 }
 
+// プロパティ定義のデータ型。プロパティ管理の画面と同じ選択肢。
+export const PROPERTY_DATA_TYPES = ["文字列", "数値", "日付", "真偽値"] as const
+export type PropertyDataType = (typeof PROPERTY_DATA_TYPES)[number]
+
 // ─── スキーマ抽出 ───
 
 export type LabelCandidate = CandidateBase & {
   name: string
+  // 英名（Neo4j のラベル名として使う）
+  nameEn: string
   description: string
   // 既存類似ラベル（同義語登録の行き先）
   similarLabelId: string | null
@@ -34,8 +42,13 @@ export type LabelAction = "skip" | "synonym" | "new"
 // 始点・終点の参照先。既存ラベルか、同じ解析のラベル候補か
 export type LabelRef = { kind: "label"; id: string } | { kind: "candidate"; id: string }
 
+// リレーションシップタイプの参照先。既存タイプか、同じ解析のタイプ候補か
+export type RelTypeRef = { kind: "relType"; id: string } | { kind: "candidate"; id: string }
+
 export type RelTypeCandidate = CandidateBase & {
   name: string
+  // 英名（Neo4j のリレーションシップタイプ名として使う）
+  nameEn: string
   description: string
   source: LabelRef | null
   target: LabelRef | null
@@ -45,8 +58,48 @@ export type RelTypeCandidate = CandidateBase & {
   // 既存類似タイプ（ペア追加の行き先）
   similarTypeId: string | null
   similarReason: string
+  // 実行後に、このタイプ候補が指すことになったタイプ（新規ならその id、ペア追加ならその先）
+  resultRelTypeId?: string
 }
 export type RelTypeAction = "skip" | "new" | "addPair"
+
+// プロパティ定義の候補。ラベル用かリレーションシップタイプ用か。
+// 付け先は既存のもの・同じ解析の候補のどちらでもよい（候補なら、先にそちらを登録する）。
+export type PropertyCandidate = CandidateBase & {
+  name: string
+  description: string
+  dataType: PropertyDataType
+  required: PropertyRequired
+  target:
+    | { kind: "label"; ref: LabelRef }
+    | { kind: "relationshipType"; ref: RelTypeRef }
+    | null
+  // LLM が挙げた付け先の名前（参照先が見つからないときの表示用）
+  targetName: string
+}
+export type PropertyAction = "skip" | "new"
+
+// 成立条件の項目の候補（対象データ名と単位だけ。具体値はリレーションシップ側が持つ）
+export type ConditionSlotCandidate = CandidateBase & {
+  variable: string
+  unit: string
+  description: string
+  relType: RelTypeRef | null
+  relTypeName: string
+}
+export type ConditionSlotAction = "skip" | "add"
+
+// リレーションシップタイプ名の書き方：「AはB＋助詞（を・に・で）＋述語（動詞）」。
+// 例：「AはBを審議する」「AはBに属する」「AはBで発生する」。合っていなければ理由を返す。
+// チェック（lib/llm-check.ts）と候補一覧の画面の両方で使う。
+export function relTypeNameIssue(name: string): string | null {
+  const s = name.replace(/\s+/g, "").replace(/Ａ/g, "A").replace(/Ｂ/g, "B")
+  if (!s.startsWith("AはB")) return "「AはB」で始まっていません"
+  if (!"をにで".includes(s.charAt(3))) return "「AはB」のあとが「を」「に」「で」になっていません"
+  if (s.length < 5) return "述語がありません"
+  if (!/[うくぐすつぬぶむる]$/.test(s)) return "述語が動詞で終わっていません"
+  return null
+}
 
 // ─── グラフデータ抽出 ───
 
@@ -55,6 +108,9 @@ export type NodeCandidate = CandidateBase & {
   // 文書中での元の表記（name は既存ノードの書き方に揃えたもの）
   sourceText: string
   labelIds: string[]
+  // 既存ノードの実績から、一緒に付いているはずなのに付いていないラベル（上位ラベルの付け忘れ）。
+  // 自動では付けない。画面で人が付けるかどうかを決める。
+  suggestedLabelIds?: string[]
   properties: Record<string, string>
   similarNodeId: string | null
   similarReason: string
@@ -68,8 +124,26 @@ export type RelationshipCandidate = CandidateBase & {
   start: NodeRef
   relTypeId: string
   end: NodeRef
+  // タイプのプロパティ定義にある名前だけ。キーはプロパティ名
+  properties?: Record<string, string>
+  // 成立条件（条件セットの並び。セットの中は「かつ」、セット同士は「または」）。キーは条件項目の id
+  conditionSets?: RelationshipConditions[]
 }
 export type RelationshipAction = "skip" | "register"
+
+// ─── チェックで外した候補 ───
+// 抽出（LLM が文書から挙げたもの）とチェック（それを照らし合わせて候補に残すか決めるもの）を
+// 分けているので、チェックで外したものも理由つきで残し、人があとから確かめられるようにする。
+export type RejectedCandidate = {
+  stage: "schema" | "graph"
+  // 何の候補だったか（「ラベル」「リレーションシップ」など）
+  kind: string
+  // 何を外したか（名前や「始点 →タイプ→ 終点」）
+  summary: string
+  reason: string
+}
+// 1件の保存の上限（Cosmos の 2MB）を超えないよう、残す件数を決めておく
+export const MAX_REJECTED = 500
 
 export type ExtractionTargets = { schema: boolean; graph: boolean }
 
@@ -83,10 +157,14 @@ export type Extraction = {
   text?: string
   labels: LabelCandidate[]
   relTypes: RelTypeCandidate[]
+  // 以前の解析結果には無い（読むときは ?? [] で扱う）
+  properties?: PropertyCandidate[]
+  conditionSlots?: ConditionSlotCandidate[]
   nodes: NodeCandidate[]
   relationships: RelationshipCandidate[]
   // 解析中に気づいたこと（読み飛ばした件数など）
   notes: string[]
+  rejected?: RejectedCandidate[]
   graphExtractedAt?: string
   createdBy: string
   createdAt: string
@@ -98,6 +176,12 @@ export type ExtractionSummary = Pick<Extraction, "id" | "sourceDocName" | "targe
   pending: number
 }
 
-export function pendingCount(e: Pick<Extraction, "labels" | "relTypes" | "nodes" | "relationships">): number {
-  return [...e.labels, ...e.relTypes, ...e.nodes, ...e.relationships].filter((c) => c.status === "pending").length
+export function pendingCount(
+  e: Pick<Extraction, "labels" | "relTypes" | "properties" | "conditionSlots" | "nodes" | "relationships">,
+): number {
+  return [
+    ...e.labels, ...e.relTypes, ...(e.properties ?? []), ...(e.conditionSlots ?? []), ...e.nodes, ...e.relationships,
+  ].filter((c) => c.status === "pending").length
 }
+
+export type { ConditionValue }

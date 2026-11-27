@@ -27,6 +27,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       nodes: [...resource.nodes.filter((c) => c.status === "done"), ...result.nodes],
       relationships: [...resource.relationships.filter((c) => c.status === "done"), ...result.relationships],
       notes: [...resource.notes.filter((n) => !n.startsWith("［グラフ］")), ...result.notes.map((n) => `［グラフ］${n}`)],
+      rejected: [...(resource.rejected ?? []).filter((r) => r.stage !== "graph"), ...result.rejected],
       graphExtractedAt: now,
       updatedAt: now,
     }

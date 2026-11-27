@@ -1,7 +1,8 @@
 "use client"
 
-// LLMによる解析（AI活用）。文書を LLM に読ませ、スキーマ（ラベル・リレーションシップタイプ）と
-// グラフデータ（ノード・リレーションシップ）の候補を出す。
+// LLMによる解析（AI活用）。文書を LLM に読ませ、スキーマ（ラベル・リレーションシップタイプ・
+// プロパティ定義・成立条件の項目）とグラフデータ（ノード・リレーションシップ）の候補を出す。
+// 抽出結果はチェック（lib/llm-check.ts）を通してから候補になる。チェックで外したものも理由つきで見せる。
 //
 // 候補は行ごとにアクションを1つ選び（最初は「見送り」）、タブ下の「○○のアクションを実行」でまとめて反映する。
 // 押した瞬間に登録はしない。見送りのままの行は実行しても一覧に残る（あとで考え直せるように）。登録は各画面と同じ API を通すので、重複チェックや確認履歴も同じに働く。
@@ -19,27 +20,34 @@ import { normalizeName } from "@/lib/normalize"
 import { useProject } from "@/app/project-context"
 import { useListOrder } from "@/components/use-list-order"
 import type { GraphNode, Label, LabelPair, RelationshipType } from "@/lib/graph-types"
+import { formatCondition } from "@/lib/relation-conditions"
 import {
-  LLM_ANALYSIS_MODEL_LABEL,
-  type Extraction, type ExtractionSummary, type LabelCandidate, type LabelRef,
-  type NodeCandidate, type NodeRef, type RelTypeCandidate, type RelationshipCandidate,
+  LLM_ANALYSIS_MODEL_LABEL, relTypeNameIssue,
+  type ConditionSlotCandidate, type Extraction, type ExtractionSummary, type LabelCandidate, type LabelRef,
+  type NodeCandidate, type NodeRef, type PropertyCandidate, type RelTypeCandidate, type RelTypeRef,
+  type RelationshipCandidate,
 } from "@/lib/llm-analysis-types"
 
-type Tab = "labels" | "relTypes" | "nodes" | "relationships"
+type Tab = "labels" | "relTypes" | "properties" | "conditionSlots" | "nodes" | "relationships"
 const TABS: { id: Tab; name: string; target: "schema" | "graph" }[] = [
   { id: "labels", name: "ラベル", target: "schema" },
   { id: "relTypes", name: "リレーションシップタイプ", target: "schema" },
+  { id: "properties", name: "プロパティ定義", target: "schema" },
+  { id: "conditionSlots", name: "成立条件の項目", target: "schema" },
   { id: "nodes", name: "ノード", target: "graph" },
   { id: "relationships", name: "リレーションシップ", target: "graph" },
 ]
+type AnyCandidate =
+  | LabelCandidate | RelTypeCandidate | PropertyCandidate | ConditionSlotCandidate | NodeCandidate | RelationshipCandidate
 // その文書で行った抽出のタブだけを出す（0件のタブが「抽出して0件」か「抽出していない」か分からなくならないように）
-const tabsOf = (e: Extraction) => TABS.filter((t) => e.targets[t.target])
+// プロパティ定義・成立条件の項目は、それを抽出するようになる前の解析結果には無いので出さない
+const tabsOf = (e: Extraction) => TABS.filter((t) => e.targets[t.target] && e[t.id] !== undefined)
 
 // 行ごとに選べるアクション。先頭の「見送り」が既定。
 type ActionOption = { id: string; name: string }
 const SKIP: ActionOption = { id: "skip", name: "見送り" }
 
-type Update = { id: string; outcome: string; resultLabelId?: string; resultNodeId?: string }
+type Update = { id: string; outcome: string; resultLabelId?: string; resultRelTypeId?: string; resultNodeId?: string }
 
 async function readError(res: Response, fallback: string): Promise<string> {
   try {
@@ -74,6 +82,8 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
   const [refEdits, setRefEdits] = useState<Record<string, { source?: LabelRef | null; target?: LabelRef | null }>>({})
   // 新規登録するときに名前を変えたもの（候補 id → 名前）
   const [nameEdits, setNameEdits] = useState<Record<string, string>>({})
+  // ノード候補で、実績から足りないとわかったラベルを付けないことにしたもの（既定は付ける）
+  const [skipSuggested, setSkipSuggested] = useState<Record<string, boolean>>({})
   const [rowErrors, setRowErrors] = useState<Record<string, string>>({})
   const [showDone, setShowDone] = useState(false)
   const [executing, setExecuting] = useState(false)
@@ -119,7 +129,7 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
   }, [active, projectId, fetchList, fetchExisting])
 
   const resetDetailState = () => {
-    setActions({}); setRefEdits({}); setNameEdits({}); setRowErrors({}); setDetailError(null); setShowDone(false)
+    setActions({}); setRefEdits({}); setNameEdits({}); setSkipSuggested({}); setRowErrors({}); setDetailError(null); setShowDone(false)
   }
 
   const openExtraction = async (id: string) => {
@@ -181,7 +191,18 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
   const nodeById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes])
   const labelCandById = useMemo(() => new Map((current?.labels ?? []).map((c) => [c.id, c])), [current])
   const nodeCandById = useMemo(() => new Map((current?.nodes ?? []).map((c) => [c.id, c])), [current])
+  const relTypeCandById = useMemo(() => new Map((current?.relTypes ?? []).map((c) => [c.id, c])), [current])
   const labelName = (id: string) => labelById.get(id)?.name ?? "（削除済み）"
+
+  // タイプ候補を参照する付け先。実行済みなら、その結果のタイプを指す
+  const resolveRelTypeRef = (ref: RelTypeRef | null): { id: string | null; name: string; pendingCand?: RelTypeCandidate } => {
+    if (!ref) return { id: null, name: "" }
+    if (ref.kind === "relType") return { id: ref.id, name: typeById.get(ref.id)?.name ?? "（削除済み）" }
+    const cand = relTypeCandById.get(ref.id)
+    if (!cand) return { id: null, name: "（候補が見つかりません）" }
+    if (cand.resultRelTypeId) return { id: cand.resultRelTypeId, name: typeById.get(cand.resultRelTypeId)?.name ?? cand.name }
+    return { id: null, name: cand.name, pendingCand: cand }
+  }
 
   // ラベル候補を参照する始点・終点。実行済みなら、その結果のラベルを指す
   const resolveLabelRef = (ref: LabelRef | null): { id: string | null; name: string; pendingCand?: LabelCandidate } => {
@@ -203,13 +224,18 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
       const n = nodeById.get(cand.resultNodeId)
       return { id: cand.resultNodeId, name: n?.name ?? cand.name, labelIds: n?.labelIds ?? cand.labelIds }
     }
-    return { id: null, name: cand.name, labelIds: cand.labelIds, pendingCand: cand }
+    return { id: null, name: cand.name, labelIds: candLabelIds(cand), pendingCand: cand }
   }
+  // ノード候補を登録するときのラベル。実績から足りないとわかったラベルは、外すと決めていなければ足す
+  const candLabelIds = (c: NodeCandidate) =>
+    skipSuggested[c.id] ? c.labelIds : [...new Set([...c.labelIds, ...(c.suggestedLabelIds ?? [])])]
 
   const sourceOf = (c: RelTypeCandidate) => (refEdits[c.id]?.source !== undefined ? refEdits[c.id].source! : c.source)
   const targetOf = (c: RelTypeCandidate) => (refEdits[c.id]?.target !== undefined ? refEdits[c.id].target! : c.target)
 
-  const actionOptions = (kind: Tab, c: LabelCandidate | RelTypeCandidate | NodeCandidate | RelationshipCandidate): ActionOption[] => {
+  const actionOptions = (kind: Tab, c: AnyCandidate): ActionOption[] => {
+    if (kind === "properties") return [SKIP, { id: "new", name: "プロパティ登録" }]
+    if (kind === "conditionSlots") return [SKIP, { id: "add", name: "項目を追加" }]
     if (kind === "labels") {
       const l = c as LabelCandidate
       return [SKIP, ...(l.similarLabelId && labelById.has(l.similarLabelId) ? [{ id: "synonym", name: "同義語登録" }] : []), { id: "new", name: "新規ラベル登録" }]
@@ -225,7 +251,7 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
   const nameOf = (c: { id: string; name: string }) => (nameEdits[c.id] ?? c.name).trim()
 
   const rowsOf = (kind: Tab) => {
-    const all = (current?.[kind] ?? []) as (LabelCandidate | RelTypeCandidate | NodeCandidate | RelationshipCandidate)[]
+    const all = (current?.[kind] ?? []) as AnyCandidate[]
     return showDone ? all : all.filter((c) => c.status === "pending")
   }
   const pendingOf = (kind: Tab) => ((current?.[kind] ?? []) as { status: string }[]).filter((c) => c.status === "pending").length
@@ -244,6 +270,8 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
     try {
       if (tab === "labels") await runLabels(rows as LabelCandidate[], updates, errors)
       if (tab === "relTypes") await runRelTypes(rows as RelTypeCandidate[], updates, errors)
+      if (tab === "properties") await runProperties(rows as PropertyCandidate[], updates, errors)
+      if (tab === "conditionSlots") await runConditionSlots(rows as ConditionSlotCandidate[], updates, errors)
       if (tab === "nodes") await runNodes(rows as NodeCandidate[], updates, errors)
       if (tab === "relationships") await runRelationships(rows as RelationshipCandidate[], updates, errors)
 
@@ -294,7 +322,7 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
       const res = await fetch("/api/labels", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ projectId, name: nameOf(c), description: c.description }),
+        body: JSON.stringify({ projectId, name: nameOf(c), nameEn: c.nameEn ?? "", description: c.description }),
       })
       if (!res.ok) { errors[c.id] = await readError(res, "ラベルを登録できませんでした"); continue }
       const created: Label = await res.json()
@@ -332,7 +360,7 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
         if (!type) { errors[c.id] = "ペアを足す先のタイプが見つかりません"; continue }
         const err = await addPairTo(type, pair)
         if (err) { errors[c.id] = err; continue }
-        updates.push({ id: c.id, outcome: `「${type.name}」にペアを追加` })
+        updates.push({ id: c.id, outcome: `「${type.name}」にペアを追加`, resultRelTypeId: type.id })
         continue
       }
       // 同じ名前のタイプをこの実行の中で先に作っていたら、そちらにペアを足す（同名タイプを2つ作らない）
@@ -340,18 +368,75 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
       if (sameName) {
         const err = await addPairTo(sameName, pair)
         if (err) { errors[c.id] = err; continue }
-        updates.push({ id: c.id, outcome: `同じ名前の「${sameName.name}」にペアを追加` })
+        updates.push({ id: c.id, outcome: `同じ名前の「${sameName.name}」にペアを追加`, resultRelTypeId: sameName.id })
         continue
       }
       const res = await fetch("/api/relationship-types", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ projectId, name: nameOf(c), description: c.description, labelPairs: [pair] }),
+        body: JSON.stringify({ projectId, name: nameOf(c), nameEn: c.nameEn ?? "", description: c.description, labelPairs: [pair] }),
       })
       if (!res.ok) { errors[c.id] = await readError(res, "タイプを登録できませんでした"); continue }
       const created: RelationshipType = await res.json()
       latest.set(created.id, created)
-      updates.push({ id: c.id, outcome: `新規タイプ「${created.name}」として登録` })
+      updates.push({ id: c.id, outcome: `新規タイプ「${created.name}」として登録`, resultRelTypeId: created.id })
+    }
+  }
+
+  // プロパティ定義の付け先（ラベルかタイプ。候補なら登録済みの結果）
+  const resolvePropTarget = (c: PropertyCandidate): { id: string | null; name: string; pendingName?: string } => {
+    if (!c.target) return { id: null, name: c.targetName }
+    if (c.target.kind === "label") {
+      const r = resolveLabelRef(c.target.ref)
+      return { id: r.id, name: r.name || c.targetName, pendingName: r.pendingCand ? nameOf(r.pendingCand) : undefined }
+    }
+    const r = resolveRelTypeRef(c.target.ref)
+    return { id: r.id, name: r.name || c.targetName, pendingName: r.pendingCand ? nameOf(r.pendingCand) : undefined }
+  }
+
+  const runProperties = async (rows: PropertyCandidate[], updates: Update[], errors: Record<string, string>) => {
+    for (const c of rows) {
+      const t = resolvePropTarget(c)
+      if (t.pendingName) {
+        errors[c.id] = `付け先の候補「${t.pendingName}」を先に${c.target?.kind === "label" ? "ラベル" : "リレーションシップタイプ"}のタブで登録してください`
+        continue
+      }
+      if (!c.target || !t.id) { errors[c.id] = "付け先が見つかりません"; continue }
+      const res = await fetch("/api/properties", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          projectId, name: nameOf(c), description: c.description, dataType: c.dataType, required: c.required,
+          targetType: c.target.kind, targetId: t.id,
+        }),
+      })
+      if (!res.ok) { errors[c.id] = await readError(res, "プロパティを登録できませんでした"); continue }
+      updates.push({ id: c.id, outcome: `「${t.name}」のプロパティとして登録` })
+    }
+  }
+
+  // 同じタイプへの項目追加が続いても上書きし合わないよう、1件ずつ順に実行する
+  const runConditionSlots = async (rows: ConditionSlotCandidate[], updates: Update[], errors: Record<string, string>) => {
+    const latest = new Map(relTypes.map((t) => [t.id, t]))
+    for (const c of rows) {
+      const r = resolveRelTypeRef(c.relType)
+      if (r.pendingCand) { errors[c.id] = `タイプ候補「${nameOf(r.pendingCand)}」を先にリレーションシップタイプのタブで登録してください`; continue }
+      const type = r.id ? latest.get(r.id) : undefined
+      if (!type) { errors[c.id] = "項目を足す先のタイプが見つかりません"; continue }
+      const slots = type.conditions ?? []
+      if (slots.some((s) => normalizeName(s.variable) === normalizeName(c.variable))) {
+        updates.push({ id: c.id, outcome: `「${type.name}」に同じ項目がもうあったため追加せず` })
+        continue
+      }
+      const slot = { id: crypto.randomUUID(), variable: c.variable, ...(c.unit ? { unit: c.unit } : {}), ...(c.description ? { description: c.description } : {}) }
+      const res = await fetch(`/api/relationship-types/${type.id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ conditions: [...slots, slot] }),
+      })
+      if (!res.ok) { errors[c.id] = await readError(res, "成立条件の項目を追加できませんでした"); continue }
+      latest.set(type.id, await res.json())
+      updates.push({ id: c.id, outcome: `「${type.name}」の成立条件の項目に追加` })
     }
   }
 
@@ -361,7 +446,7 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          projectId, name: nameOf(c), labelIds: c.labelIds,
+          projectId, name: nameOf(c), labelIds: candLabelIds(c),
           properties: Object.keys(c.properties).length ? c.properties : undefined,
         }),
       })
@@ -380,12 +465,19 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
         continue
       }
       if (!s.id || !e.id) { errors[c.id] = "始点・終点のノードが見つかりません"; continue }
+      // ラベルペアに合わないものは登録しない。ノードのラベルを直せば、もう一度実行できる
+      if (pairMismatch(c)) {
+        errors[c.id] = "始点・終点のノードのラベルが、タイプのラベルペアに合いません。ノード管理でラベルを直してから実行してください"
+        continue
+      }
       const res = await fetch("/api/relationships", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           projectId, startNodeId: s.id, relTypeId: c.relTypeId, endNodeId: e.id,
           evidence: c.evidence, sourceDocName: current?.sourceDocName,
+          properties: c.properties && Object.keys(c.properties).length ? c.properties : undefined,
+          conditionSets: c.conditionSets ?? [],
         }),
       })
       if (!res.ok) { errors[c.id] = await readError(res, "リレーションシップを登録できませんでした"); continue }
@@ -452,6 +544,9 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
     c.status === "done" && "opacity-60",
     c.status === "pending" && actionOf(c.id) !== "skip" && "bg-emerald-50 dark:bg-emerald-950/30",
   )
+
+  const NameEn = ({ value }: { value?: string }) =>
+    value ? <span className="mt-0.5 block text-xs text-muted-foreground">英名：{value}</span> : null
 
   const Evidence = ({ text }: { text: string }) =>
     text ? <span className="mt-0.5 block text-xs text-muted-foreground">「{text}」</span> : null
@@ -530,6 +625,9 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
     ? ((current[tab] ?? []) as { id: string; status: string }[]).filter((c) => c.status === "pending" && actionOf(c.id) !== "skip").length
     : 0
   const tabName = TABS.find((t) => t.id === tab)?.name ?? ""
+  // チェックで外した候補のうち、今のタブの種類のもの（RejectedCandidate.kind はタブ名と同じ呼び方）
+  const tabRejectedKind = tabName
+  const tabRejected = (current?.rejected ?? []).filter((r) => r.kind === tabRejectedKind)
 
   return (
     <div className="flex h-full flex-col">
@@ -543,7 +641,7 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
         <div className="flex-1 overflow-auto p-6">
           <div className="mb-6 flex items-start justify-between gap-4">
             <p className="text-sm text-muted-foreground">
-              既存文書をLLMで解析して、スキーマ（ラベル／リレーションシップタイプ）とグラフデータ（ノード／リレーションシップ）の候補を抽出します。
+              既存文書をLLMで解析して、スキーマ（ラベル／リレーションシップタイプ／プロパティ定義／成立条件の項目）とグラフデータ（ノード／リレーションシップ）の候補を抽出します。抽出したものは決まりと既存データでチェックし、外したものは理由つきで確認できます。
             </p>
             <div className="flex shrink-0 items-center gap-2">
               <span className="whitespace-nowrap text-sm font-medium text-foreground">解析AIモデル（LLM）</span>
@@ -704,9 +802,22 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
                 ))}
               </div>
 
-              {current.notes.length > 0 && (
+              {(current.notes.length > 0 || tabRejected.length > 0) && (
                 <div className="border-b border-border px-5 py-2 text-xs text-muted-foreground">
                   {current.notes.map((n, i) => <p key={i}>{n}</p>)}
+                  {/* チェックで外した候補。抽出とチェックを分けているので、何をなぜ外したかを確かめられるようにする */}
+                  {tabRejected.length > 0 && (
+                    <details className="mt-1">
+                      <summary className="cursor-pointer text-foreground">
+                        チェックで外した{tabRejectedKind}の候補（{tabRejected.length}件）を見る
+                      </summary>
+                      <ul className="mt-1 space-y-0.5">
+                        {tabRejected.map((r, i) => (
+                          <li key={i}><span className="text-foreground">{r.summary}</span>：{r.reason}</li>
+                        ))}
+                      </ul>
+                    </details>
+                  )}
                 </div>
               )}
 
@@ -748,6 +859,21 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
                       <th className={cn(thClass, "w-80")}>アクション選択</th>
                     </tr>
                   )}
+                  {tab === "properties" && (
+                    <tr>
+                      <th className={thClass}>プロパティ定義候補</th>
+                      <th className={cn(thClass, "w-32")}>データ型・必須</th>
+                      <th className={thClass}>付け先</th>
+                      <th className={cn(thClass, "w-56")}>アクション選択</th>
+                    </tr>
+                  )}
+                  {tab === "conditionSlots" && (
+                    <tr>
+                      <th className={thClass}>成立条件の項目候補（対象データ）</th>
+                      <th className={thClass}>リレーションシップタイプ</th>
+                      <th className={cn(thClass, "w-56")}>アクション選択</th>
+                    </tr>
+                  )}
                   {tab === "nodes" && (
                     <tr>
                       <th className={thClass}>ノード候補</th>
@@ -771,6 +897,7 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
                     <tr key={c.id} className={rowClass(c)}>
                       <td className={tdClass}>
                         {NameCell({ c })}
+                        {NameEn({ value: c.nameEn })}
                         {c.description && <span className="mt-0.5 block text-xs text-muted-foreground">{c.description}</span>}
                         {Evidence({ text: c.evidence })}
                         {RowError({ id: c.id })}
@@ -791,6 +918,12 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
                     <tr key={c.id} className={rowClass(c)}>
                       <td className={tdClass}>
                         {NameCell({ c })}
+                        {c.status === "pending" && relTypeNameIssue(nameOf(c)) && (
+                          <span className="mt-1 block text-xs text-amber-700 dark:text-amber-400">
+                            名前の書き方が決まり（AはB＋を／に／で＋動詞）に合っていません：{relTypeNameIssue(nameOf(c))}
+                          </span>
+                        )}
+                        {NameEn({ value: c.nameEn })}
                         {c.description && <span className="mt-0.5 block text-xs text-muted-foreground">{c.description}</span>}
                         {Evidence({ text: c.evidence })}
                         {RowError({ id: c.id })}
@@ -809,6 +942,51 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
                     </tr>
                   ))}
 
+                  {tab === "properties" && (tabRows as PropertyCandidate[]).map((c) => {
+                    const t = resolvePropTarget(c)
+                    return (
+                      <tr key={c.id} className={rowClass(c)}>
+                        <td className={tdClass}>
+                          {NameCell({ c })}
+                          {c.description && <span className="mt-0.5 block text-xs text-muted-foreground">{c.description}</span>}
+                          {Evidence({ text: c.evidence })}
+                          {RowError({ id: c.id })}
+                        </td>
+                        <td className={cn(tdClass, "text-xs text-muted-foreground")}>{c.dataType}・{c.required}</td>
+                        <td className={tdClass}>
+                          {c.target?.kind === "label"
+                            ? <LabelChip name={t.name || "—"} />
+                            : <span className="text-sm text-foreground">{t.name || "—"}</span>}
+                          <span className="mt-0.5 block text-xs text-muted-foreground">
+                            {c.target?.kind === "label" ? "ラベル" : "リレーションシップタイプ"}
+                          </span>
+                          {t.pendingName && <span className="block text-xs text-amber-600 dark:text-amber-400">未登録の候補</span>}
+                        </td>
+                        <td className={tdClass}>{ActionSelect({ kind: "properties", c })}</td>
+                      </tr>
+                    )
+                  })}
+
+                  {tab === "conditionSlots" && (tabRows as ConditionSlotCandidate[]).map((c) => {
+                    const r = resolveRelTypeRef(c.relType)
+                    return (
+                      <tr key={c.id} className={rowClass(c)}>
+                        <td className={tdClass}>
+                          <span className="font-medium text-foreground">{c.variable}</span>
+                          {c.unit && <span className="ml-1 text-xs text-muted-foreground">（単位：{c.unit}）</span>}
+                          {c.description && <span className="mt-0.5 block text-xs text-muted-foreground">{c.description}</span>}
+                          {Evidence({ text: c.evidence })}
+                          {RowError({ id: c.id })}
+                        </td>
+                        <td className={tdClass}>
+                          <span className="text-sm text-foreground">{r.name || c.relTypeName}</span>
+                          {r.pendingCand && <span className="block text-xs text-amber-600 dark:text-amber-400">未登録のタイプ候補</span>}
+                        </td>
+                        <td className={tdClass}>{ActionSelect({ kind: "conditionSlots", c })}</td>
+                      </tr>
+                    )
+                  })}
+
                   {tab === "nodes" && (tabRows as NodeCandidate[]).map((c) => (
                     <tr key={c.id} className={rowClass(c)}>
                       <td className={tdClass}>
@@ -820,7 +998,21 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
                         {RowError({ id: c.id })}
                       </td>
                       <td className={tdClass}>
-                        <LabelChips names={c.labelIds.map(labelName)} />
+                        <LabelChips names={(c.status === "pending" ? candLabelIds(c) : c.labelIds).map(labelName)} />
+                        {c.status === "pending" && (c.suggestedLabelIds ?? []).length > 0 && (
+                          <label className="mt-1 flex items-start gap-1.5 text-xs text-amber-700 dark:text-amber-400">
+                            <input
+                              type="checkbox"
+                              className="mt-0.5"
+                              checked={!skipSuggested[c.id]}
+                              disabled={executing}
+                              onChange={(e) => setSkipSuggested((prev) => ({ ...prev, [c.id]: !e.target.checked }))}
+                            />
+                            <span>
+                              既存ノードの実績では {(c.suggestedLabelIds ?? []).map((id) => `「${labelName(id)}」`).join("")} も付いています。付けて登録する
+                            </span>
+                          </label>
+                        )}
                         {Object.entries(c.properties).map(([k, v]) => (
                           <span key={k} className="mt-1 block text-xs text-muted-foreground">{k}：{v}</span>
                         ))}
@@ -848,6 +1040,19 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
                             <AlertTriangle className="h-3 w-3" />ラベルペアに合いません
                           </span>
                         )}
+                        {Object.entries(c.properties ?? {}).map(([k, v]) => (
+                          <span key={k} className="mt-1 block text-xs text-muted-foreground">{k}：{v}</span>
+                        ))}
+                        {(c.conditionSets ?? []).map((set, i) => {
+                          const slots = typeById.get(c.relTypeId)?.conditions ?? []
+                          const text = Object.entries(set)
+                            .map(([slotId, v]) => formatCondition(slots.find((s) => s.id === slotId), v)).join(" かつ ")
+                          return (
+                            <span key={i} className="mt-1 block text-xs text-muted-foreground">
+                              {i === 0 ? "成立条件：" : "または："}{text}
+                            </span>
+                          )
+                        })}
                         {RowError({ id: c.id })}
                       </td>
                       <td className={tdClass}>{NodeRefCell({ r: c.end })}</td>
@@ -899,7 +1104,7 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
 function firstTab(e: Extraction): Tab {
   const tabs = tabsOf(e)
   for (const t of tabs) {
-    if ((e[t.id] as { status: string }[]).some((c) => c.status === "pending")) return t.id
+    if (((e[t.id] ?? []) as { status: string }[]).some((c) => c.status === "pending")) return t.id
   }
   return tabs[0]?.id ?? "labels"
 }

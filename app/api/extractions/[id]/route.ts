@@ -8,9 +8,9 @@ import { checkProjectAccess } from "@/lib/project-access"
 import { extractionContainer, withoutText } from "@/lib/llm-analysis-server"
 import type { Extraction } from "@/lib/llm-analysis-types"
 
-type CandidateUpdate = { id: string; outcome: string; resultLabelId?: string; resultNodeId?: string }
-type Kind = "labels" | "relTypes" | "nodes" | "relationships"
-const KINDS: Kind[] = ["labels", "relTypes", "nodes", "relationships"]
+type CandidateUpdate = { id: string; outcome: string; resultLabelId?: string; resultRelTypeId?: string; resultNodeId?: string }
+type Kind = "labels" | "relTypes" | "properties" | "conditionSlots" | "nodes" | "relationships"
+const KINDS: Kind[] = ["labels", "relTypes", "properties", "conditionSlots", "nodes", "relationships"]
 
 async function load(request: NextRequest, id: string) {
   const container = await extractionContainer()
@@ -46,12 +46,13 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
       if (updates.length === 0) continue
       const byId = new Map(updates.map((u) => [u.id, u]))
       // 候補の型ごとに結果の欄が違うので、共通の欄だけを書き換える
-      next[kind] = (next[kind] as { id: string }[]).map((c) => {
+      next[kind] = ((next[kind] ?? []) as { id: string }[]).map((c) => {
         const u = byId.get(c.id)
         if (!u) return c
         return {
           ...c, status: "done", outcome: u.outcome,
           ...(u.resultLabelId ? { resultLabelId: u.resultLabelId } : {}),
+          ...(u.resultRelTypeId ? { resultRelTypeId: u.resultRelTypeId } : {}),
           ...(u.resultNodeId ? { resultNodeId: u.resultNodeId } : {}),
         }
       }) as never

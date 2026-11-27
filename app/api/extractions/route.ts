@@ -26,7 +26,7 @@ export async function GET(request: NextRequest) {
     const container = await extractionContainer()
     const { resources } = await container.items
       .query<Extraction>({
-        query: "SELECT c.id, c.sourceDocName, c.targets, c.createdAt, c.createdBy, c.labels, c.relTypes, c.nodes, c.relationships FROM c WHERE c.projectId = @p",
+        query: "SELECT c.id, c.sourceDocName, c.targets, c.createdAt, c.createdBy, c.labels, c.relTypes, c.properties, c.conditionSlots, c.nodes, c.relationships FROM c WHERE c.projectId = @p",
         parameters: [{ name: "@p", value: projectId }],
       })
       .fetchAll()
@@ -81,12 +81,15 @@ export async function POST(request: NextRequest) {
       text,
       labels: schemaResult?.labels ?? [],
       relTypes: schemaResult?.relTypes ?? [],
+      properties: schemaResult?.properties ?? [],
+      conditionSlots: schemaResult?.conditionSlots ?? [],
       nodes: graphResult?.nodes ?? [],
       relationships: graphResult?.relationships ?? [],
       notes: [
         ...(schemaResult?.notes ?? []).map((n) => `［スキーマ］${n}`),
         ...(graphResult?.notes ?? []).map((n) => `［グラフ］${n}`),
       ],
+      rejected: [...(schemaResult?.rejected ?? []), ...(graphResult?.rejected ?? [])],
       graphExtractedAt: graph ? now : undefined,
       createdBy: getPrincipalName(request),
       createdAt: now,
