@@ -115,7 +115,7 @@ export function RelationshipDetailPanel({
 
   // ─── 始点・終点の変更 ───
   const endsStart = endsStartId ? nodeById.get(endsStartId) ?? null : null
-  const { startChoices: endsStartChoices, endChoices: endsEndChoices } =
+  const { startChoices: endsStartChoices, endChoices: endsEndChoices, startLabelIds: endsStartLabelIds, endLabelIds: endsEndLabelIds } =
     useEndChoices(nodes, selectedType, endsStart, endsRestrict)
   const endsChanged = endsStartId !== selected.startNodeId || endsEndId !== selected.endNodeId
   const endsDuplicate = relationships.some((r) =>
@@ -375,6 +375,7 @@ export function RelationshipDetailPanel({
                 始点ノード(A) <span className="text-destructive">*</span>
               </FieldLabel>
               <NodePicker nodes={endsStartChoices} allNodes={nodes} labelName={labelName} value={endsStartId}
+                filterLabelIds={endsStartLabelIds}
                 onChange={(id) => { setEndsStartId(id); setEndsError(null) }} placeholder="始点にするノードを探す" />
             </div>
             <div className="space-y-1.5">
@@ -385,6 +386,7 @@ export function RelationshipDetailPanel({
                 <p className="text-xs text-muted-foreground">先に始点ノード(A)を選んでください</p>
               ) : (
                 <NodePicker nodes={endsEndChoices} allNodes={nodes} labelName={labelName} value={endsEndId}
+                  filterLabelIds={endsEndLabelIds}
                   onChange={(id) => { setEndsEndId(id); setEndsError(null) }} placeholder="終点にするノードを探す" />
               )}
             </div>

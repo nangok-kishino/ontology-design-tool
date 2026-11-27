@@ -16,11 +16,18 @@ import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { LabelChip, LabelChips } from "@/components/label-chip"
 import { nextOrder } from "@/lib/organize"
+import { cn } from "@/lib/utils"
 import { normalizeName } from "@/lib/normalize"
 import type { GraphNode, Relationship, RelationshipType } from "@/lib/graph-types"
 import { Loader2, Search, X } from "lucide-react"
 
+// 一覧に一度に並べる件数。これを超えたら件数を出し、名前かラベルで絞り込んでもらう
+const PICKER_LIMIT = 60
+
 // ノードを名前で絞り込んで選ぶ欄。件数が多いので素の Select では探しにくい。
+// filterLabelIds を渡すと、そのラベルで絞り込むボタンを出す（ラベルペアの始点・終点ラベルなど）。
+// 一覧は先頭の PICKER_LIMIT 件だけなので、多いラベル（部品図面など）に埋もれて他のラベルのノードが
+// 見えなくならないように、ラベルで切り替えられるようにしている。
 export function NodePicker({
   nodes,
   labelName,
@@ -29,6 +36,7 @@ export function NodePicker({
   placeholder,
   doneIds,
   allNodes,
+  filterLabelIds,
 }: {
   nodes: GraphNode[]
   labelName: (id: string) => string
@@ -39,13 +47,26 @@ export function NodePicker({
   doneIds?: Set<string>
   // 選んであるノードを探す範囲。候補（nodes）に入らないノードが選んである場合でも表示できるように
   allNodes?: GraphNode[]
+  // 絞り込みボタンにするラベル（2つ以上あるときだけ出す）
+  filterLabelIds?: string[]
 }) {
   const [query, setQuery] = useState("")
+  const [labelFilter, setLabelFilter] = useState("")
   const selected = (allNodes ?? nodes).find((n) => n.id === value) ?? null
-  const shown = useMemo(() => {
+  // 絞り込みに使えるラベル（そのラベルのノードが候補に1件以上あるもの）と件数
+  const labelCounts = useMemo(() => {
+    const ids = [...new Set(filterLabelIds ?? [])]
+    return ids
+      .map((id) => ({ id, count: nodes.filter((n) => (n.labelIds ?? []).includes(id)).length }))
+      .filter((x) => x.count > 0)
+  }, [filterLabelIds, nodes])
+  const activeLabel = labelCounts.some((x) => x.id === labelFilter) ? labelFilter : ""
+  const matched = useMemo(() => {
     const q = normalizeName(query)
-    return nodes.filter((n) => !q || normalizeName(n.name).includes(q)).slice(0, 60)
-  }, [nodes, query])
+    return nodes.filter((n) =>
+      (!q || normalizeName(n.name).includes(q)) && (!activeLabel || (n.labelIds ?? []).includes(activeLabel)))
+  }, [nodes, query, activeLabel])
+  const shown = matched.slice(0, PICKER_LIMIT)
 
   if (selected) {
     return (
@@ -69,6 +90,22 @@ export function NodePicker({
         <Input value={query} onChange={(e) => setQuery(e.target.value)}
           placeholder={placeholder} className="h-8 pl-7" />
       </div>
+      {labelCounts.length > 1 && (
+        <div className="flex flex-wrap gap-1">
+          {[{ id: "", name: "すべて", count: nodes.length }, ...labelCounts.map((x) => ({ ...x, name: labelName(x.id) }))].map((x) => (
+            <button key={x.id || "__all__"} type="button"
+              className={cn(
+                "rounded-full border px-2 py-0.5 text-xs transition-colors",
+                activeLabel === x.id
+                  ? "border-primary bg-primary text-primary-foreground"
+                  : "border-border text-muted-foreground hover:bg-muted",
+              )}
+              onClick={() => setLabelFilter(x.id)}>
+              {x.name}（{x.count}）
+            </button>
+          ))}
+        </div>
+      )}
       <div className="max-h-44 overflow-y-auto rounded-lg border border-border">
         {shown.length === 0 ? (
           <p className="py-3 text-center text-xs text-muted-foreground">該当するノードがありません</p>
@@ -84,6 +121,11 @@ export function NodePicker({
           </button>
         ))}
       </div>
+      {matched.length > shown.length && (
+        <p className="text-xs text-muted-foreground">
+          ほか{matched.length - shown.length}件あります。名前で検索するか{labelCounts.length > 1 ? "、ラベルで絞り込む" : ""}と表示されます。
+        </p>
+      )}
     </div>
   )
 }
@@ -111,7 +153,18 @@ export function useEndChoices(
     )
     return liveNodes.filter((n) => (n.labelIds ?? []).some((id) => allowed.has(id)))
   }, [liveNodes, restrictToSchema, type, start])
-  return { startChoices, endChoices }
+  // 絞り込みボタンにするラベル：タイプのラベルペアの始点ラベル・終点ラベル（終点は選んだ始点で使えるもの）
+  const startLabelIds = useMemo(
+    () => (type?.labelPairs ?? []).map((p) => p.sourceLabelId),
+    [type],
+  )
+  const endLabelIds = useMemo(
+    () => (type?.labelPairs ?? [])
+      .filter((p) => !start || (start.labelIds ?? []).includes(p.sourceLabelId))
+      .map((p) => p.targetLabelId),
+    [type, start],
+  )
+  return { startChoices, endChoices, startLabelIds, endLabelIds }
 }
 
 export function RelationshipAddDialog({
@@ -159,7 +212,7 @@ export function RelationshipAddDialog({
   const nodeById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes])
   const newType = orderedTypes.find((t) => t.id === newTypeId) ?? null
   const newStart = newStartId ? nodeById.get(newStartId) ?? null : null
-  const { startChoices, endChoices } = useEndChoices(nodes, newType, newStart, restrictToSchema)
+  const { startChoices, endChoices, startLabelIds, endLabelIds } = useEndChoices(nodes, newType, newStart, restrictToSchema)
 
   // 選んだタイプ・始点で既に繋いである終点と、選んだタイプ・終点で既に繋いである始点。
   // 同じ組み合わせはサーバーでも 409 で止まるが、選ぶ前に分かるようにする
@@ -260,7 +313,7 @@ export function RelationshipAddDialog({
               <p className="text-xs text-muted-foreground">先にリレーションシップタイプを選んでください</p>
             ) : (
               <>
-                <NodePicker nodes={startChoices} labelName={labelName} value={newStartId}
+                <NodePicker nodes={startChoices} labelName={labelName} value={newStartId} filterLabelIds={startLabelIds}
                   onChange={(id) => { setNewStartId(id); setAddError(null) }}
                   placeholder="始点にするノードを探す" doneIds={linkedStartIds} />
                 {restrictToSchema && startChoices.length === 0 && (
@@ -279,7 +332,7 @@ export function RelationshipAddDialog({
               <p className="text-xs text-muted-foreground">先に始点ノード(A)を選んでください</p>
             ) : (
               <>
-                <NodePicker nodes={endChoices} labelName={labelName} value={newEndId}
+                <NodePicker nodes={endChoices} labelName={labelName} value={newEndId} filterLabelIds={endLabelIds}
                   onChange={(id) => { setNewEndId(id); setAddError(null) }} placeholder="終点にするノードを探す"
                   doneIds={linkedEndIds} />
                 {restrictToSchema && endChoices.length === 0 && (

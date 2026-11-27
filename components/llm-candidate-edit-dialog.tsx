@@ -441,11 +441,13 @@ export function CandidateEditDialog({
               <div className="space-y-1.5">
                 <FieldLabel className="text-sm font-medium">始点ノード(A) <span className="text-destructive">*</span></FieldLabel>
                 <NodePicker nodes={pickerNodes} labelName={ctx.labelName} value={pickerValue(start)}
+                  filterLabelIds={(relType?.labelPairs ?? []).map((p) => p.sourceLabelId)}
                   onChange={(k) => setStart(parseNodeKey(k))} placeholder="始点にするノードを探す" />
               </div>
               <div className="space-y-1.5">
                 <FieldLabel className="text-sm font-medium">終点ノード(B) <span className="text-destructive">*</span></FieldLabel>
                 <NodePicker nodes={pickerNodes} labelName={ctx.labelName} value={pickerValue(end)}
+                  filterLabelIds={(relType?.labelPairs ?? []).map((p) => p.targetLabelId)}
                   onChange={(k) => setEnd(parseNodeKey(k))} placeholder="終点にするノードを探す" />
                 <p className="text-xs text-muted-foreground">既存ノードのほか、同じ解析の未登録のノード候補も選べます（候補はノードのタブで先に登録します）。</p>
               </div>
