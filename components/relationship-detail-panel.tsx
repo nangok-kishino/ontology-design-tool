@@ -262,11 +262,17 @@ export function RelationshipDetailPanel({
                 ノードに上位ラベルを足すか、タイプ側にペアを足してください。
               </p>
             )}
-            {/* 出典・根拠は全リレーションシップ共通の欄。LLM 解析で作ったときは自動で入り、あとから直せる */}
+            {/* 出典・根拠は全リレーションシップ共通の欄。LLM 解析で作ったときは自動で入り、あとから直せる。
+                出典は必須（空のままでは保存できない） */}
             <div className="space-y-1.5">
-              <FieldLabel className="text-sm font-medium">出典</FieldLabel>
+              <FieldLabel className="text-sm font-medium">
+                出典 <span className="text-destructive">*</span>
+              </FieldLabel>
               <Input value={editSource} onChange={(e) => setEditSource(e.target.value)} className="h-8"
-                placeholder="文書名・ページなど" />
+                placeholder="文書名・ページなど" aria-invalid={!editSource.trim()} />
+              {!editSource.trim() && (
+                <p className="text-xs text-destructive">出典を入力してください。空のままでは保存できません。</p>
+              )}
             </div>
             <div className="space-y-1.5">
               <FieldLabel className="text-sm font-medium">根拠</FieldLabel>
@@ -343,7 +349,7 @@ export function RelationshipDetailPanel({
           <Trash2 className="h-3.5 w-3.5" />削除
         </Button>
         <Button size="sm" className="gap-1.5" onClick={handleSave}
-          disabled={!dirty || saving || editConditionSets.some((set) => hasIncompleteConditions(selectedType?.conditions, set))}>
+          disabled={!dirty || saving || !editSource.trim() || editConditionSets.some((set) => hasIncompleteConditions(selectedType?.conditions, set))}>
           {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}保存
         </Button>
       </div>

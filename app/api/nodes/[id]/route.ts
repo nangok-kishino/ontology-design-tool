@@ -6,6 +6,8 @@ import { appendEditEvent } from "@/lib/confirmation"
 import { normalizeName, trimName } from "@/lib/normalize"
 import { CONTAINERS, type GraphNode, type Relationship } from "@/lib/graph-types"
 import { syncNodeCopies } from "@/lib/relationship-copies"
+import { cleanSourceDocNames } from "@/lib/node-sources"
+import { backfillNodeSources } from "@/lib/node-sources-server"
 
 const CONTAINER = CONTAINERS.nodes
 
@@ -18,6 +20,9 @@ function diffNodeFields(before: GraphNode, after: GraphNode): string[] {
   if (a !== b) changed.push("labelIds")
   if (JSON.stringify(before.properties ?? {}) !== JSON.stringify(after.properties ?? {})) {
     changed.push("properties")
+  }
+  if (JSON.stringify(before.sourceDocNames ?? []) !== JSON.stringify(after.sourceDocNames ?? [])) {
+    changed.push("sourceDocNames")
   }
   return changed
 }
@@ -61,6 +66,7 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
       name,
       labelIds,
       properties: body.properties !== undefined ? body.properties : existing.properties,
+      sourceDocNames: body.sourceDocNames !== undefined ? cleanSourceDocNames(body.sourceDocNames) : existing.sourceDocNames,
       normalizedName: normalized,
       status: body.status ?? existing.status,
       aliases: body.aliases !== undefined ? body.aliases : existing.aliases,
@@ -91,6 +97,14 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
     const changed = diffNodeFields(existing, merged)
     if (resource && (changed.includes("name") || changed.includes("labelIds"))) {
       await syncNodeCopies(resource)
+    }
+    // 出典を記録するラベルをあとから付けたら、既にあるリレーションシップの出典から補う
+    if (resource && changed.includes("labelIds")) {
+      const filled = await backfillNodeSources(existing.projectId, [id])
+      if (filled > 0) {
+        const { resource: refreshed } = await container.item(id, id).read<GraphNode>()
+        return NextResponse.json(refreshed ?? resource)
+      }
     }
     return NextResponse.json(resource)
   } catch (error: any) {

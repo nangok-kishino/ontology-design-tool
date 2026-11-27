@@ -448,6 +448,8 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
         body: JSON.stringify({
           projectId, name: nameOf(c), labelIds: candLabelIds(c),
           properties: Object.keys(c.properties).length ? c.properties : undefined,
+          // 「出典を記録する」ラベルが付くノードだけ、サーバ側でこの文書を出典に足す
+          sourceDocName: current?.sourceDocName,
         }),
       })
       if (!res.ok) { errors[c.id] = await readError(res, "ノードを登録できませんでした"); continue }

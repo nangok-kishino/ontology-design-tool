@@ -5,6 +5,7 @@ import { checkProjectAccess } from "@/lib/project-access"
 import {
   CONTAINERS, normalizeConditionSets, type GraphNode, type Relationship, type RelationshipType,
 } from "@/lib/graph-types"
+import { addSourceToNodes } from "@/lib/node-sources-server"
 
 const CONTAINER = CONTAINERS.relationships
 
@@ -40,6 +41,8 @@ export async function GET(request: NextRequest) {
 //   ラベルの階層が無くなったため、上位ラベルの付け忘れで「本当は正しいのに弾かれる」ことが起こりうる。
 //   弾くより、作らせたうえで画面で目立たせたほうが取りこぼしが少ない（docs/graph-model.md §3-2）。
 //   同じ (始点・タイプ・終点) の重複だけは 409 で止める。
+// 【出典は必須】どの文書のどこから読み取ったかを後から必ずたどれるようにする。
+//   登録したら、始点・終点のうち「出典を記録する」ラベルが付いたノードにも、同じ出典を足す。
 export async function POST(request: NextRequest) {
   try {
     const body = await request.json()
@@ -51,6 +54,8 @@ export async function POST(request: NextRequest) {
     if (!startNodeId || !relTypeId || !endNodeId) {
       return NextResponse.json({ error: "始点ノード・タイプ・終点ノードを選んでください" }, { status: 400 })
     }
+    const sourceDocName = typeof body.sourceDocName === "string" ? body.sourceDocName.trim() : ""
+    if (!sourceDocName) return NextResponse.json({ error: "出典を入力してください" }, { status: 400 })
 
     const [nodeContainer, typeContainer, container] = await Promise.all([
       getContainer(CONTAINERS.nodes),
@@ -104,7 +109,7 @@ export async function POST(request: NextRequest) {
       properties: body.properties ?? undefined,
       // 旧形式（conditions に1セット）で渡されたときも、条件セットとして受け取る
       conditionSets: normalizeConditionSets(body.conditionSets ?? (body.conditions ? [body.conditions] : [])),
-      sourceDocName: body.sourceDocName,
+      sourceDocName,
       evidence: body.evidence,
       sourceCandidateId: body.sourceCandidateId,
       order: body.order,
@@ -116,6 +121,7 @@ export async function POST(request: NextRequest) {
       updatedAt: now,
     }
     const { resource } = await container.items.create(item)
+    await addSourceToNodes(body.projectId, [startNodeId, endNodeId], sourceDocName)
     return NextResponse.json(resource, { status: 201 })
   } catch (error) {
     console.error("POST /api/relationships:", error)

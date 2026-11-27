@@ -74,6 +74,7 @@ export function LabelsScreen({ initialSelectedId, active }: { initialSelectedId?
   const [newName, setNewName] = useState("")
   const [newNameEn, setNewNameEn] = useState("")
   const [newSynonyms, setNewSynonyms] = useState<string[]>([])
+  const [newRecordSources, setNewRecordSources] = useState(false)
   const [newDesc, setNewDesc] = useState("")
   const [newGroupId, setNewGroupId] = useState<string | null>(null)
   const [adding, setAdding] = useState(false)
@@ -85,6 +86,7 @@ export function LabelsScreen({ initialSelectedId, active }: { initialSelectedId?
   const [editName, setEditName] = useState("")
   const [editNameEn, setEditNameEn] = useState("")
   const [editSynonyms, setEditSynonyms] = useState<string[]>([])
+  const [editRecordSources, setEditRecordSources] = useState(false)
   const [editDesc, setEditDesc] = useState("")
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
@@ -136,6 +138,7 @@ export function LabelsScreen({ initialSelectedId, active }: { initialSelectedId?
     setEditName(selected.name)
     setEditNameEn(selected.nameEn ?? "")
     setEditSynonyms(selected.synonyms ?? [])
+    setEditRecordSources(!!selected.recordSources)
     setEditDesc(selected.description ?? "")
     setEditGroupId(selected.groupId ?? null)
     setPropsDirty(false)
@@ -228,6 +231,7 @@ export function LabelsScreen({ initialSelectedId, active }: { initialSelectedId?
   // ─── 追加 ───
   const openAddDialog = () => {
     setNewName(""); setNewNameEn(""); setNewSynonyms([]); setNewDesc("")
+    setNewRecordSources(false)
     setNewGroupId(null)
     setAddError(null); setAddedNames([]); setShowAdd(true)
   }
@@ -242,6 +246,7 @@ export function LabelsScreen({ initialSelectedId, active }: { initialSelectedId?
         body: JSON.stringify({
           projectId, name: newName.trim(), nameEn: newNameEn.trim(),
           synonyms: newSynonyms, description: newDesc,
+          recordSources: newRecordSources,
           groupId: newGroupId,
           // 選んだグループの末尾に置く
           order: nextOrder(labels.filter((l) => groupKeyOf(l) === (newGroupId ?? UNGROUPED))),
@@ -274,7 +279,8 @@ export function LabelsScreen({ initialSelectedId, active }: { initialSelectedId?
     (editName !== selected.name ||
       editNameEn !== (selected.nameEn ?? "") ||
       editDesc !== (selected.description ?? "") ||
-      editSynonyms.join("\n") !== (selected.synonyms ?? []).join("\n"))
+      editSynonyms.join("\n") !== (selected.synonyms ?? []).join("\n") ||
+      editRecordSources !== !!selected.recordSources)
   const groupDirty = !!selected && (editGroupId ?? null) !== (selected.groupId ?? null)
   const dirty = basicDirty || groupDirty || propsDirty
 
@@ -289,6 +295,7 @@ export function LabelsScreen({ initialSelectedId, active }: { initialSelectedId?
           body: JSON.stringify({
             name: editName.trim(), nameEn: editNameEn.trim(),
             synonyms: editSynonyms, description: editDesc,
+            recordSources: editRecordSources,
           }),
         })
         if (!res.ok) {
@@ -582,6 +589,17 @@ export function LabelsScreen({ initialSelectedId, active }: { initialSelectedId?
                     <Textarea rows={4} value={editDesc} onChange={(e) => setEditDesc(e.target.value)} />
                   </div>
                   <div className="space-y-1.5">
+                    <label className="flex cursor-pointer items-center gap-2 text-sm font-medium text-foreground">
+                      <input type="checkbox" checked={editRecordSources} onChange={(e) => setEditRecordSources(e.target.checked)} />
+                      出典を記録する
+                    </label>
+                    <p className="text-xs text-muted-foreground">
+                      オンにすると、このラベルのノードに、LLM 抽出で登録したときや、そのノードを端にしたリレーションシップを登録したときの文書名を、出典として自動で足します。
+                      設計制約・設計判断・品質特性・故障モードなど、どの文書に書かれていたかを残したいものに使います。図面番号のように多くの文書に出てくるものはオフのままにしてください。
+                      あとからオンにしたときは、既に登録されているリレーションシップの出典からも補います。
+                    </p>
+                  </div>
+                  <div className="space-y-1.5">
                     <FieldLabel className="text-sm font-medium">ラベルグループ</FieldLabel>
                     <Select
                       value={editGroupId ?? "__none__"}
@@ -680,6 +698,16 @@ export function LabelsScreen({ initialSelectedId, active }: { initialSelectedId?
             <div className="space-y-1.5">
               <FieldLabel className="text-sm font-medium">説明</FieldLabel>
               <Textarea rows={3} value={newDesc} onChange={(e) => setNewDesc(e.target.value)} />
+            </div>
+            <div className="space-y-1.5">
+              <label className="flex cursor-pointer items-center gap-2 text-sm font-medium text-foreground">
+                <input type="checkbox" checked={newRecordSources} onChange={(e) => setNewRecordSources(e.target.checked)} />
+                出典を記録する
+              </label>
+              <p className="text-xs text-muted-foreground">
+                オンにすると、このラベルのノードに、LLM 抽出で登録したときや、そのノードを端にしたリレーションシップを登録したときの文書名を、出典として自動で足します。
+                設計制約・設計判断・品質特性・故障モードなど、どの文書に書かれていたかを残したいものに使います。図面番号のように多くの文書に出てくるものはオフのままにしてください。
+              </p>
             </div>
             {addError && <p className="text-xs text-destructive">{addError}</p>}
             {addedNames.length > 0 && (

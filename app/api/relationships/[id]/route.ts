@@ -6,6 +6,7 @@ import { appendEditEvent, appendUnconfirmEvent, deriveConfirmationStatus } from 
 import {
   CONTAINERS, conditionSetsOf, normalizeConditionSets, type GraphNode, type Relationship,
 } from "@/lib/graph-types"
+import { addSourceToNodes } from "@/lib/node-sources-server"
 
 const CONTAINER = CONTAINERS.relationships
 
@@ -106,6 +107,12 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
       })
     }
 
+    // 出典は必須。出典が空の既存データは、出典を送ってこない更新（並べ替えなど）では止めず、
+    // 出典の欄を送ってきた保存（詳細パネル）で入力を求める
+    if (body.sourceDocName !== undefined && (typeof body.sourceDocName !== "string" || !body.sourceDocName.trim())) {
+      return NextResponse.json({ error: "出典を入力してください" }, { status: 400 })
+    }
+
     const actor = getPrincipalName(request)
     const merged: Relationship = {
       ...existing,
@@ -133,6 +140,10 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
     }
     const updated: Relationship = { ...merged, confirmations }
     const { resource } = await container.item(id, id).replace(updated)
+    // 出典か端が変わったら、今の端のノード（出典を記録する対象のもの）に出典を足す。元の出典は消さない
+    if (resource && ((updated.sourceDocName ?? "") !== (existing.sourceDocName ?? "") || ends.startNodeId)) {
+      await addSourceToNodes(existing.projectId, [updated.startNodeId, updated.endNodeId], updated.sourceDocName)
+    }
     return NextResponse.json(resource)
   } catch (error: any) {
     if (error?.code === 404) return NextResponse.json({ error: "見つかりません" }, { status: 404 })

@@ -4,6 +4,8 @@ import { getPrincipalName } from "@/lib/auth"
 import { checkProjectAccess } from "@/lib/project-access"
 import { normalizeName, trimName } from "@/lib/normalize"
 import { CONTAINERS, type GraphNode } from "@/lib/graph-types"
+import { addSourceDocName, cleanSourceDocNames, recordsSources } from "@/lib/node-sources"
+import { recordingLabels } from "@/lib/node-sources-server"
 
 const CONTAINER = CONTAINERS.nodes
 
@@ -78,6 +80,15 @@ export async function POST(request: NextRequest) {
       )
     }
 
+    // 出典：手で入れたもの（sourceDocNames）はそのまま。LLM 抽出から渡される文書名（sourceDocName）は、
+    // 「出典を記録する」ラベルが付いているときだけ足す
+    let sourceDocNames = cleanSourceDocNames(body.sourceDocNames)
+    if (typeof body.sourceDocName === "string" && body.sourceDocName.trim()) {
+      if (recordsSources({ labelIds }, await recordingLabels(body.projectId))) {
+        sourceDocNames = addSourceDocName(sourceDocNames, body.sourceDocName)
+      }
+    }
+
     const now = new Date().toISOString()
     const actor = getPrincipalName(request)
     const item: GraphNode = {
@@ -86,6 +97,7 @@ export async function POST(request: NextRequest) {
       name,
       labelIds,
       properties: body.properties ?? undefined,
+      ...(sourceDocNames.length > 0 ? { sourceDocNames } : {}),
       order: body.order,
       // 登録は即時。名寄せチェックは別軸なので、着地点は未チェック。
       status: "provisional",

@@ -15,6 +15,7 @@ import { normalizeName } from "@/lib/normalize"
 import { extractGraph, type GraphContext } from "@/lib/llm-analysis"
 import type { GraphNode, Relationship } from "@/lib/graph-types"
 import type { RejectedCandidate } from "@/lib/llm-analysis-types"
+import { sameDocName } from "@/lib/node-sources"
 
 export type EvalNodeRow = {
   registered?: { id: string; name: string; labelIds: string[] }
@@ -51,16 +52,6 @@ export type EvalResult = {
   }
   notes: string[]
   rejected: RejectedCandidate[]
-}
-
-// 出典と文書名の照合。前後の空白・全角半角・大文字小文字の違いと、拡張子の有無は同じとみなす
-const docKey = (s: string) => s.normalize("NFKC").trim().toLowerCase()
-const stripExt = (s: string) => s.replace(/\.[a-z0-9]{1,5}$/, "")
-export function sameDocName(a: string | undefined, b: string): boolean {
-  if (!a) return false
-  const x = docKey(a)
-  const y = docKey(b)
-  return x === y || stripExt(x) === stripExt(y)
 }
 
 const nameKeys = (n: GraphNode) => [n.name, ...(n.aliases ?? [])].map(normalizeName).filter(Boolean)

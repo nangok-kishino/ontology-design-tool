@@ -245,6 +245,10 @@ export function buildCypher(data: GraphData): string {
       if (value === null || value === undefined || value === "") continue
       sets.push(`n.${escLabel(key)} = ${escStr(String(value))}`)
     }
+    // 出典（文書名の配列）。ノードから元の文書へたどれるようにする
+    if ((n.sourceDocNames ?? []).length > 0) {
+      sets.push(`n.sourceDocs = [${(n.sourceDocNames ?? []).map(escStr).join(", ")}]`)
+    }
     // 来歴
     if (n.registeredBy) sets.push(`n.registeredBy = ${escStr(n.registeredBy)}`)
     if (n.registeredAt) sets.push(`n.registeredAt = ${escStr(n.registeredAt)}`)

@@ -28,6 +28,8 @@ import { nextOrder, placeAt, sortByOrder, orderBetween, ORDER_STEP } from "@/lib
 import { normalizeName } from "@/lib/normalize"
 import { deriveGraphConfirmation } from "@/lib/graph-confirmation"
 import type { GraphNode, Label, PropertyDef } from "@/lib/graph-types"
+import { recordsSources } from "@/lib/node-sources"
+import { SynonymInput } from "@/components/synonym-input"
 import { NodeNameCheckDialog } from "@/components/node-name-check-dialog"
 import { LabelChip, LabelChips } from "@/components/label-chip"
 import {
@@ -97,6 +99,7 @@ export function NodesScreen({ initialSelectedLabelId, active }: {
   const [editName, setEditName] = useState("")
   const [editLabelIds, setEditLabelIds] = useState<string[]>([])
   const [editValues, setEditValues] = useState<Record<string, string>>({})
+  const [editSources, setEditSources] = useState<string[]>([])
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
   const [mergedChildren, setMergedChildren] = useState<GraphNode[]>([])
@@ -152,6 +155,7 @@ export function NodesScreen({ initialSelectedLabelId, active }: {
     setEditName(selected.name)
     setEditLabelIds(selected.labelIds ?? [])
     setEditValues(selected.properties ?? {})
+    setEditSources(selected.sourceDocNames ?? [])
     setSaveError(null)
     fetch(`/api/nodes?projectId=${selected.projectId}&mergedInto=${selected.id}`)
       .then((r) => r.json())
@@ -324,7 +328,8 @@ export function NodesScreen({ initialSelectedLabelId, active }: {
     !!selected &&
     (editName !== selected.name ||
       [...editLabelIds].sort().join("|") !== [...(selected.labelIds ?? [])].sort().join("|") ||
-      JSON.stringify(editValues) !== JSON.stringify(selected.properties ?? {}))
+      JSON.stringify(editValues) !== JSON.stringify(selected.properties ?? {}) ||
+      editSources.join("|") !== (selected.sourceDocNames ?? []).join("|"))
 
   const handleSave = async () => {
     if (!selected || !editName.trim()) return
@@ -338,7 +343,7 @@ export function NodesScreen({ initialSelectedLabelId, active }: {
       const res = await fetch(`/api/nodes/${selected.id}`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: editName.trim(), labelIds: editLabelIds, properties: values }),
+        body: JSON.stringify({ name: editName.trim(), labelIds: editLabelIds, properties: values, sourceDocNames: editSources }),
       })
       if (!res.ok) {
         const err = await res.json().catch(() => ({}))
@@ -772,6 +777,16 @@ export function NodesScreen({ initialSelectedLabelId, active }: {
                     <p className="text-xs text-muted-foreground">
                       上位・下位をまとめたいときは、上位のラベルも付けてください。
                       リレーションシップタイプは、ノードが持つラベルで使えるかどうかが決まります。
+                    </p>
+                  </div>
+                  <div className="space-y-1.5">
+                    <FieldLabel className="text-sm font-medium">出典</FieldLabel>
+                    <SynonymInput value={editSources} onChange={setEditSources}
+                      itemName="出典" splitOnComma={false} placeholder="文書名（Enterで追加）" />
+                    <p className="text-xs text-muted-foreground">
+                      {recordsSources({ labelIds: editLabelIds }, labels)
+                        ? "出典を記録するラベルが付いているので、このノードを端にしたリレーションシップを登録すると、その出典がここに自動で足されます。"
+                        : "任意です。このノードのラベルは出典を自動では記録しないので、残したいときは手で入れてください。"}
                     </p>
                   </div>
                   {saveError && <p className="text-xs text-destructive">{saveError}</p>}

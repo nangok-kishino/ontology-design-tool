@@ -3,6 +3,7 @@ import { getContainer } from "@/lib/cosmos"
 import { getPrincipalName } from "@/lib/auth"
 import { checkProjectAccess } from "@/lib/project-access"
 import { normalizeName } from "@/lib/normalize"
+import { addSourceDocName } from "@/lib/node-sources"
 import {
   CONTAINERS,
   type GraphNode,
@@ -78,12 +79,18 @@ export async function POST(request: NextRequest) {
       const canonicalProperties =
         body.canonicalProperties !== undefined ? body.canonicalProperties : canonical.properties
 
+      // 出典は両方を合わせる（同じものを指している以上、どちらの文書にも出てきたことになるため）。
+      // 統合を解除しても、代表に足した出典は外さない（どれが元々どちらの分だったか決められないため）
+      let sourceDocNames = canonical.sourceDocNames ?? []
+      for (const d of loser.sourceDocNames ?? []) sourceDocNames = addSourceDocName(sourceDocNames, d)
+
       // 統合は代表の名寄せチェックも済ませたことにする
       await nodes.item(canonicalId, canonicalId).replace({
         ...canonical,
         status: "confirmed",
         aliases: Array.from(aliasSet),
         properties: canonicalProperties,
+        ...(sourceDocNames.length > 0 ? { sourceDocNames } : {}),
         updatedBy: actor,
         updatedAt: nowIso,
       })

@@ -194,7 +194,7 @@ export function RelationshipAddDialog({
         body: JSON.stringify({
           projectId,
           startNodeId: newStartId, relTypeId: newTypeId, endNodeId: newEndId,
-          sourceDocName: newSource.trim() || undefined,
+          sourceDocName: newSource.trim(),
           evidence: newEvidence.trim() || undefined,
           order: nextOrder(relationships),
         }),
@@ -291,7 +291,9 @@ export function RelationshipAddDialog({
             )}
           </div>
           <div className="space-y-1.5">
-            <FieldLabel className="text-sm font-medium">出典</FieldLabel>
+            <FieldLabel className="text-sm font-medium">
+              出典 <span className="text-destructive">*</span>
+            </FieldLabel>
             <Input value={newSource} onChange={(e) => setNewSource(e.target.value)} className="h-8"
               placeholder="文書名・ページなど" />
           </div>
@@ -317,11 +319,11 @@ export function RelationshipAddDialog({
         <DialogFooter>
           <Button variant="outline" onClick={() => onOpenChange(false)}>閉じる</Button>
           <Button variant="outline" onClick={() => handleAdd(true)}
-            disabled={adding || !newStartId || !newTypeId || !newEndId || duplicate}>
+            disabled={adding || !newStartId || !newTypeId || !newEndId || !newSource.trim() || duplicate}>
             {adding && <Loader2 className="h-3.5 w-3.5 animate-spin" />}追加して続ける
           </Button>
           <Button onClick={() => handleAdd(false)}
-            disabled={adding || !newStartId || !newTypeId || !newEndId || duplicate}>
+            disabled={adding || !newStartId || !newTypeId || !newEndId || !newSource.trim() || duplicate}>
             {adding && <Loader2 className="h-3.5 w-3.5 animate-spin" />}追加
           </Button>
         </DialogFooter>

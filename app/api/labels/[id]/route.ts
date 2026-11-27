@@ -7,6 +7,7 @@ import { diffLabelFields } from "@/lib/graph-confirmation"
 import { cleanSynonyms, findSynonymConflict, type LabelForSynonymCheck } from "@/lib/label-synonyms"
 import { CONTAINERS, type GraphNode, type Label, type PropertyDef, type RelationshipType } from "@/lib/graph-types"
 import { syncNodeCopies } from "@/lib/relationship-copies"
+import { backfillNodeSources } from "@/lib/node-sources-server"
 
 const CONTAINER = CONTAINERS.labels
 
@@ -46,6 +47,7 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
       name: body.name ?? existing.name,
       nameEn: body.nameEn !== undefined ? body.nameEn : (existing.nameEn ?? ""),
       description: body.description ?? existing.description,
+      recordSources: typeof body.recordSources === "boolean" ? body.recordSources : existing.recordSources,
       updatedBy: actor,
       updatedAt: new Date().toISOString(),
     }
@@ -73,6 +75,10 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
       ),
     }
     const { resource } = await container.item(id, id).replace(updated)
+    // 出典の記録をオンにしたら、このラベルのノードに、既にあるリレーションシップの出典を補う
+    if (updated.recordSources && !existing.recordSources) {
+      await backfillNodeSources(existing.projectId)
+    }
     return NextResponse.json(resource)
   } catch (error: any) {
     if (error?.code === 404) return NextResponse.json({ error: "見つかりません" }, { status: 404 })

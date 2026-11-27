@@ -60,6 +60,10 @@ export type Label = {
   // 個体の言い換えである「別名」（GraphNode.aliases）とは別物。
   synonyms?: string[]
   description: string
+  // 出典を記録するラベルか。オンのラベルが付いたノードには、LLM 抽出で承認したときや、
+  // そのノードを端にしたリレーションシップを登録したときに、文書名を出典として自動で足す。
+  // 設計制約・故障モードなど品質に関わるものに使う（図面番号のようにどこにでも出るものには使わない）。
+  recordSources?: boolean
   // 予約ラベルのときだけ入る。通常のラベルは未設定。
   system?: SystemLabel
   createdBy?: string
@@ -127,6 +131,9 @@ export type GraphNode = {
   // このノードが代表として吸収した別名（表記揺れ）
   aliases?: string[]
   mergedInto?: string | null
+  // 出典（文書名）。任意で、複数持てる（同じノードが複数の文書に出てくるため）。
+  // 自動で足すのは「出典を記録する」ラベル（Label.recordSources）が付いたノードだけ。手ではどのノードにも入れられる。
+  sourceDocNames?: string[]
   registeredBy: string
   registeredAt: string
   updatedBy: string
