@@ -31,16 +31,23 @@ const newId = () => crypto.randomUUID()
 
 // ───────────────────────── 名前の照合 ─────────────────────────
 
+// ラベル名の照合。名前・同義語のほか、LLM には英名も見せているので英名でも受け取る
 function labelByTerm(labels: Label[], term: string): Label | undefined {
   const key = normalizeName(term)
   if (!key) return undefined
   return labels.find((l) =>
-    normalizeName(l.name) === key || (l.synonyms ?? []).some((s) => normalizeName(s) === key))
+    normalizeName(l.name) === key || (l.synonyms ?? []).some((s) => normalizeName(s) === key)) ??
+    labels.find((l) => !!l.nameEn && enKey(l.nameEn) === enKey(term))
 }
 
+// タイプ名の照合。LLM には英名も見せているので、英名で書いてきたものも同じタイプとして受け取る
+// （英名は Neo4j のタイプ名なので、大文字小文字・区切り記号の違いも同じとみなす）
+const enKey = (s: string) => s.normalize("NFKC").toUpperCase().replace(/[\s_\-]+/g, "")
 function typeByName(relTypes: RelationshipType[], name: string): RelationshipType | undefined {
   const key = normalizeName(name)
-  return key ? relTypes.find((t) => normalizeName(t.name) === key) : undefined
+  if (!key) return undefined
+  return relTypes.find((t) => normalizeName(t.name) === key) ??
+    relTypes.find((t) => !!t.nameEn && enKey(t.nameEn) === enKey(name))
 }
 
 function liveNodeByName(nodes: GraphNode[], name: string): GraphNode[] {
@@ -511,6 +518,9 @@ export function checkGraph(raws: GraphRaw[], ctx: GraphContext, implied: Map<str
     }
     byKey.set(setKey, cand)
     if (!byName.has(key)) byName.set(key, cand)
+    // リレーションシップの端に、文書中の表記のまま書かれることもあるので、その表記でも引けるようにする
+    const srcKey = normalizeName(n.sourceText ?? "")
+    if (srcKey && !byName.has(srcKey)) byName.set(srcKey, cand)
     nodeCands.push(cand)
   }
   if (rejected.count("ノード")) notes.push(`既存ノードと同じ名前・同じラベルだった ${rejected.count("ノード")} 件はノード候補から外しました。`)
@@ -543,14 +553,18 @@ export function checkGraph(raws: GraphRaw[], ctx: GraphContext, implied: Map<str
   let droppedRelProps = 0
   let droppedConditions = 0
   for (const raw of raws) for (const r of raw.relationships ?? []) {
-    const summary = `${r.startNode} →${r.relationshipType}→ ${r.endNode}`
     const type = typeByName(relTypes, r.relationshipType)
     const start = refOf(r.startNode)
     const end = refOf(r.endNode)
+    // 一覧で読めるよう、タイプは登録済みの日本語の名前で出す（引き当てられなかったときだけ LLM が書いたまま）
+    const summary = `${r.startNode} →${type?.name ?? r.relationshipType}→ ${r.endNode}`
     if (!type || !start || !end) {
       unresolved++
+      const missing = [!start && `始点「${r.startNode}」`, !end && `終点「${r.endNode}」`].filter(Boolean).join("と")
       rejected.add("リレーションシップ", summary,
-        !type ? "タイプが既存のタイプにない" : "始点・終点のノードが、既存ノードにもノード候補にもない")
+        !type
+          ? `LLM が書いたタイプ名「${r.relationshipType}」が、登録済みのどのタイプの名前（英名を含む）とも一致しない`
+          : `${missing}が、既存ノードの名前・別名にも、ノード候補の名前・文書中の表記にも一致しない`)
       continue
     }
     // ラベルペアに合わない組み合わせは出さない（抽出のガードレール）
