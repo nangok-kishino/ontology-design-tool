@@ -155,6 +155,8 @@ export type PropertyDef = {
   name: string
   description: string
   dataType: string
+  // 選択型（dataType が "選択"）のときの選択肢。並びは表示順。各ノード・リレーションシップではこの中から選ぶ
+  options?: string[]
   required: PropertyRequired
   targetType: PropertyTarget
   // targetType==="project" のときは projectId が入る

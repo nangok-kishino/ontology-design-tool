@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server"
+import { CHOICE_TYPE, cleanOptions } from "@/lib/property-options"
 import { getContainer } from "@/lib/cosmos"
 import { getPrincipalName } from "@/lib/auth"
 import { checkProjectAccess } from "@/lib/project-access"
@@ -53,11 +54,21 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
       }
     }
 
+    // 選択型は選択肢が1つ以上要る。選択型でなくなったら選択肢は消す
+    const dataType: string = body.dataType ?? existing.dataType
+    const options = dataType === CHOICE_TYPE
+      ? cleanOptions(body.options !== undefined ? body.options : existing.options)
+      : []
+    if (dataType === CHOICE_TYPE && options.length === 0) {
+      return NextResponse.json({ error: "選択型のプロパティには選択肢を1つ以上入れてください" }, { status: 400 })
+    }
+
     const updated: PropertyDef = {
       ...existing,
       name: nextName,
       description: body.description !== undefined ? body.description : (existing.description ?? ""),
-      dataType: body.dataType ?? existing.dataType,
+      dataType,
+      options: options.length > 0 ? options : undefined,
       required: body.required ?? existing.required,
       updatedAt: new Date().toISOString(),
     }

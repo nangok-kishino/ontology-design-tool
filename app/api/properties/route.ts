@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server"
+import { CHOICE_TYPE, cleanOptions } from "@/lib/property-options"
 import { getContainer } from "@/lib/cosmos"
 import { getPrincipalName } from "@/lib/auth"
 import { checkProjectAccess } from "@/lib/project-access"
@@ -53,6 +54,13 @@ export async function POST(request: NextRequest) {
     const targetId: string = targetType === "project" ? body.projectId : body.targetId
     if (!targetId) return NextResponse.json({ error: "targetId が必要です" }, { status: 400 })
 
+    // 選択型は選択肢が1つ以上要る。選択型でなければ選択肢は持たない
+    const dataType: string = body.dataType ?? "文字列"
+    const options = dataType === CHOICE_TYPE ? cleanOptions(body.options) : []
+    if (dataType === CHOICE_TYPE && options.length === 0) {
+      return NextResponse.json({ error: "選択型のプロパティには選択肢を1つ以上入れてください" }, { status: 400 })
+    }
+
     const container = await getContainer(CONTAINER)
     // 同じ持ち主に同名のプロパティを2つ作らせない（値は名前で引くため衝突する）
     const { resources: siblings } = await container.items
@@ -71,7 +79,8 @@ export async function POST(request: NextRequest) {
       projectId: body.projectId,
       name,
       description: body.description ?? "",
-      dataType: body.dataType ?? "文字列",
+      dataType,
+      ...(options.length > 0 ? { options } : {}),
       required: body.required === "必須" ? "必須" : "任意",
       targetType,
       targetId,

@@ -22,11 +22,13 @@ import { Tooltip } from "@/components/ui/tooltip"
 import { Info, Loader2, Pencil, Plus, Trash2 } from "lucide-react"
 import { cn } from "@/lib/utils"
 import type { PropertyDef, PropertyRequired, PropertyTarget } from "@/lib/graph-types"
+import { CHOICE_TYPE } from "@/lib/property-options"
+import { SynonymInput } from "@/components/synonym-input"
 
-export const DATA_TYPES = ["文字列", "数値", "日付", "真偽値"] as const
+export const DATA_TYPES = ["文字列", "数値", "日付", "真偽値", "選択"] as const
 
 const DATA_TYPE_LABELS: Record<string, string> = {
-  "文字列": "文字列型", "数値": "数値型", "日付": "日付型", "日時": "日付型", "真偽値": "真偽値型",
+  "文字列": "文字列型", "数値": "数値型", "日付": "日付型", "日時": "日付型", "真偽値": "真偽値型", "選択": "選択型",
 }
 export function dataTypeLabel(dataType: string): string {
   return DATA_TYPE_LABELS[dataType] ?? `${dataType}型`
@@ -51,6 +53,18 @@ export function PropertyInput({
         <option value="">選択してください</option>
         <option value="true">はい</option>
         <option value="false">いいえ</option>
+      </select>
+    )
+  }
+  if (property.dataType === CHOICE_TYPE) {
+    const options = property.options ?? []
+    // 選択肢を直したあとで、今の選択肢に無い値が残っているときは、その値も出して消えないようにする
+    const stale = value && !options.includes(value)
+    return (
+      <select className={inputCls} value={value} onChange={(e) => onChange(e.target.value)}>
+        <option value="">選択してください</option>
+        {options.map((o) => <option key={o} value={o}>{o}</option>)}
+        {stale && <option value={value}>{value}（選択肢にない値）</option>}
       </select>
     )
   }
@@ -135,6 +149,8 @@ type DraftRow = {
   original?: PropertyDef
   name: string
   dataType: string
+  // 選択型の選択肢（選択型でなければ空）
+  options: string[]
   required: PropertyRequired
   // 削除予定。値をどうするかは削除を決めた時点で選んでもらう
   deleted?: { removeValues: boolean }
@@ -144,11 +160,12 @@ const rowStatus = (r: DraftRow): "new" | "edited" | "deleted" | "same" => {
   if (r.deleted) return "deleted"
   if (!r.original) return "new"
   const o = r.original
-  return o.name !== r.name || o.dataType !== r.dataType || o.required !== r.required ? "edited" : "same"
+  return o.name !== r.name || o.dataType !== r.dataType || o.required !== r.required ||
+    (o.options ?? []).join("\u0000") !== r.options.join("\u0000") ? "edited" : "same"
 }
 
 const toDraft = (p: PropertyDef): DraftRow => ({
-  key: p.id, original: p, name: p.name, dataType: p.dataType, required: p.required,
+  key: p.id, original: p, name: p.name, dataType: p.dataType, options: p.options ?? [], required: p.required,
 })
 
 export type PropertySectionHandle = {
@@ -163,12 +180,16 @@ function PropertyRowEditor({
   onCancel,
 }: {
   initial?: DraftRow
-  onApply: (v: { name: string; dataType: string; required: PropertyRequired }) => void
+  onApply: (v: { name: string; dataType: string; options: string[]; required: PropertyRequired }) => void
   onCancel: () => void
 }) {
   const [name, setName] = useState(initial?.name ?? "")
   const [dataType, setDataType] = useState<string>(initial?.dataType ?? "文字列")
+  const [options, setOptions] = useState<string[]>(initial?.options ?? [])
   const [required, setRequired] = useState<PropertyRequired>(initial?.required ?? "任意")
+  const isChoice = dataType === CHOICE_TYPE
+  // 選択肢から外したもの（既に入っている値は残るが、選び直すまで「選択肢にない値」になる）
+  const removedOptions = (initial?.original?.options ?? []).filter((o) => !options.includes(o))
 
   return (
     <div className="space-y-2 rounded-lg border border-border bg-muted/20 p-3">
@@ -192,6 +213,21 @@ function PropertyRowEditor({
           </SelectContent>
         </Select>
       </div>
+      {isChoice && (
+        <div className="space-y-1">
+          <p className="text-xs font-medium text-foreground">選択肢 <span className="text-destructive">*</span></p>
+          <SynonymInput value={options} onChange={setOptions} itemName="選択肢" splitOnComma={false}
+            placeholder="例：A（Enterで追加）" />
+          <p className="text-xs text-muted-foreground">
+            各ノード・リレーションシップでは、ここに並べた選択肢から選びます。並べた順に表示します。
+          </p>
+          {removedOptions.length > 0 && (
+            <p className="text-xs text-amber-700 dark:text-amber-400">
+              外した選択肢（{removedOptions.join("、")}）が入っている値はそのまま残り、「選択肢にない値」として表示されます。
+            </p>
+          )}
+        </div>
+      )}
       {initial?.original && name.trim() !== initial.original.name && (
         <p className="text-xs text-muted-foreground">
           キー名を変えると、保存時に既に入っている値のキーも一緒に付け替えます。
@@ -199,8 +235,8 @@ function PropertyRowEditor({
       )}
       <div className="flex items-center justify-end gap-2">
         <Button size="sm" variant="ghost" className="h-7" onClick={onCancel}>キャンセル</Button>
-        <Button size="sm" className="h-7" disabled={!name.trim()}
-          onClick={() => onApply({ name: name.trim(), dataType, required })}>
+        <Button size="sm" className="h-7" disabled={!name.trim() || (isChoice && options.length === 0)}
+          onClick={() => onApply({ name: name.trim(), dataType, options: isChoice ? options : [], required })}>
           {initial ? "反映" : "追加"}
         </Button>
       </div>
@@ -336,7 +372,7 @@ export const PropertySection = forwardRef<PropertySectionHandle, {
         const res = await fetch(`/api/properties/${r.original!.id}`, {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ name: r.name, dataType: r.dataType, required: r.required }),
+          body: JSON.stringify({ name: r.name, dataType: r.dataType, options: r.options, required: r.required }),
         })
         if (!res.ok) await fail(res, `「${r.name}」の更新に失敗しました`)
       }
@@ -345,7 +381,7 @@ export const PropertySection = forwardRef<PropertySectionHandle, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            projectId, name: r.name, dataType: r.dataType, required: r.required,
+            projectId, name: r.name, dataType: r.dataType, options: r.options, required: r.required,
             targetType, targetId,
           }),
         })
@@ -355,7 +391,7 @@ export const PropertySection = forwardRef<PropertySectionHandle, {
     },
   }), [dirty, rows, projectId, targetType, targetId, refresh])
 
-  const applyEdit = (key: string | "new", v: { name: string; dataType: string; required: PropertyRequired }) => {
+  const applyEdit = (key: string | "new", v: { name: string; dataType: string; options: string[]; required: PropertyRequired }) => {
     if (key === "new") {
       setRows((prev) => [...prev, { key: `new:${crypto.randomUUID()}`, ...v }])
     } else {
@@ -417,7 +453,14 @@ export const PropertySection = forwardRef<PropertySectionHandle, {
                         )}
                       </div>
                     </TableCell>
-                    <TableCell className="text-muted-foreground">{r.dataType}</TableCell>
+                    <TableCell className="text-muted-foreground">
+                      {r.dataType}
+                      {r.dataType === CHOICE_TYPE && r.options.length > 0 && (
+                        <Tooltip content={r.options.join("／")}>
+                          <span className="ml-1 cursor-help text-xs">（{r.options.length}）</span>
+                        </Tooltip>
+                      )}
+                    </TableCell>
                     <TableCell>
                       <Badge variant={r.required === "必須" ? "default" : "secondary"} className="font-normal">
                         {r.required}

@@ -10,6 +10,7 @@
 // 選んで実行したときに、各画面と同じ API を通して行う。
 
 import { normalizeName } from "@/lib/normalize"
+import { CHOICE_TYPE, matchOption } from "@/lib/property-options"
 import { callStructured } from "@/lib/llm-client"
 import { isRangeOperator, isSetOperator } from "@/lib/relation-conditions"
 import {
@@ -469,6 +470,18 @@ export function checkGraph(raws: GraphRaw[], ctx: GraphContext, implied: Map<str
   const nodeKeysOf = (labelIds: string[]) => new Set(propertyDefs
     .filter((d) => d.targetType === "project" || (d.targetType === "label" && labelIds.includes(d.targetId)))
     .map((d) => d.name))
+  // 選択型のプロパティの値を選択肢に揃える（表記揺れは選択肢の書き方に直す）。
+  // 当たらなければ null（その値は外す）。選択型でなければそのまま返す
+  const choiceDefs = propertyDefs.filter((d) => d.dataType === CHOICE_TYPE)
+  const fitChoice = (scope: (d: PropertyDef) => boolean, key: string, value: string): string | null => {
+    const defs = choiceDefs.filter((d) => d.name === key && scope(d))
+    if (defs.length === 0) return value
+    for (const d of defs) {
+      const hit = matchOption(d.options, value)
+      if (hit) return hit
+    }
+    return null
+  }
 
   // ── ノード候補 ──
   const categoryLabel = labels.find((l) => l.system === "category")
@@ -499,7 +512,10 @@ export function checkGraph(raws: GraphRaw[], ctx: GraphContext, implied: Map<str
     const props: Record<string, string> = {}
     for (const p of n.properties ?? []) {
       if (!p.value.trim()) continue
-      if (keys.has(p.key)) props[p.key] = p.value.trim()
+      const fitted = keys.has(p.key)
+        ? fitChoice((d) => d.targetType === "project" || (d.targetType === "label" && labelIds.includes(d.targetId)), p.key, p.value.trim())
+        : null
+      if (fitted) props[p.key] = fitted
       else droppedNodeProps++
     }
     const dup = byKey.get(setKey)
@@ -526,7 +542,7 @@ export function checkGraph(raws: GraphRaw[], ctx: GraphContext, implied: Map<str
   if (rejected.count("ノード")) notes.push(`既存ノードと同じ名前・同じラベルだった ${rejected.count("ノード")} 件はノード候補から外しました。`)
   if (suggested) notes.push(`既存ノードの実績から見て、付いているはずのラベルが足りないノード候補が ${suggested} 件あります。ノードのタブで確認してください。`)
   if (noCategoryLabel) notes.push(`予約ラベル「${CATEGORY_LABEL_NAME}」がプロジェクトにないため、カテゴリノード ${noCategoryLabel} 件に「${CATEGORY_LABEL_NAME}」を付けられませんでした。`)
-  if (droppedNodeProps) notes.push(`付けたラベルのプロパティにない値 ${droppedNodeProps} 件は、ノード候補に入れませんでした。`)
+  if (droppedNodeProps) notes.push(`付けたラベルのプロパティにない値と、選択型の選択肢に当たらない値 ${droppedNodeProps} 件は、ノード候補に入れませんでした。`)
 
   // 名前 → 既存ノードかノード候補
   const refOf = (name: string): NodeRef | null => {
@@ -586,7 +602,10 @@ export function checkGraph(raws: GraphRaw[], ctx: GraphContext, implied: Map<str
     const props: Record<string, string> = {}
     for (const p of r.properties ?? []) {
       if (!p.value.trim()) continue
-      if (keys.has(p.key)) props[p.key] = p.value.trim()
+      const fitted = keys.has(p.key)
+        ? fitChoice((d) => d.targetType === "relationshipType" && d.targetId === type.id, p.key, p.value.trim())
+        : null
+      if (fitted) props[p.key] = fitted
       else droppedRelProps++
     }
     const { sets, dropped } = toConditionSets(r.conditionSets ?? [], type)
@@ -600,7 +619,7 @@ export function checkGraph(raws: GraphRaw[], ctx: GraphContext, implied: Map<str
   if (alreadyRels) notes.push(`既存と同じリレーションシップ ${alreadyRels} 件は候補から外しました。`)
   if (unresolved) notes.push(`始点・終点のノードかタイプがスキーマ・候補に見つからなかった ${unresolved} 件は候補から外しました。`)
   if (offPair) notes.push(`始点・終点のノードのラベルが、タイプのラベルペアに合わなかった ${offPair} 件は候補から外しました。`)
-  if (droppedRelProps) notes.push(`タイプのプロパティにない値 ${droppedRelProps} 件は、リレーションシップ候補に入れませんでした。`)
+  if (droppedRelProps) notes.push(`タイプのプロパティにない値と、選択型の選択肢に当たらない値 ${droppedRelProps} 件は、リレーションシップ候補に入れませんでした。`)
   if (droppedConditions) notes.push(`タイプの成立条件の項目にない、または値が足りない条件 ${droppedConditions} 件は、リレーションシップ候補に入れませんでした。`)
 
   return { nodes: nodeCands, relationships: relCands, notes, rejected: rejected.done(notes) }

@@ -13,6 +13,7 @@ import {
   type GraphNode, type Label, type PropertyDef, type Relationship, type RelationshipType,
 } from "@/lib/graph-types"
 import { PROPERTY_DATA_TYPES } from "@/lib/llm-analysis-types"
+import { CHOICE_TYPE } from "@/lib/property-options"
 import type { RelationConditionOperator } from "@/lib/types"
 
 // 既存ノードは、ラベル候補に個体（ノード）が混じらないよう「これはノードの例」として見せる。
@@ -71,8 +72,11 @@ export type GraphRaw = {
 // タイプごとに見せる既存リレーションシップの実例の数
 const REL_EXAMPLES_PER_TYPE = 3
 
+// プロパティの書き方。選択型は選択肢も添える（値は選択肢のどれかにしてもらうため）
+const propLabel = (d: PropertyDef) =>
+  d.dataType === CHOICE_TYPE && (d.options ?? []).length ? `${d.name}（選択肢: ${(d.options ?? []).join("／")}）` : d.name
 const propNamesOf = (defs: PropertyDef[], targetType: PropertyDef["targetType"], targetId: string) =>
-  defs.filter((d) => d.targetType === targetType && d.targetId === targetId).map((d) => d.name)
+  defs.filter((d) => d.targetType === targetType && d.targetId === targetId).map(propLabel)
 
 function labelsContextText(labels: Label[], propertyDefs: PropertyDef[] = []): string {
   return labels.filter((l) => !l.system).map((l) => {
@@ -282,7 +286,7 @@ function schemaContextText({ labels, relTypes, nodes = [], relationships = [], p
   const nodeText = sample.map((n) =>
     `- ${n.name}［${(n.labelIds ?? []).map((id) => labelName.get(id) ?? "?").join("・") || "ラベルなし"}］`,
   ).join("\n") || "（なし）"
-  const projectKeys = propertyDefs.filter((d) => d.targetType === "project").map((d) => d.name)
+  const projectKeys = propertyDefs.filter((d) => d.targetType === "project").map(propLabel)
   return `【既存ラベル】（名前・英名・同義語・説明・プロパティ）\n${labelsContextText(labels, propertyDefs)}` +
     `${projectKeys.length ? `\n（全ノード共通のプロパティ: ${projectKeys.join("、")}）` : ""}\n\n` +
     `【既存リレーションシップタイプ】（名前・英名・始点→終点のラベルペア・説明・プロパティ・成立条件の項目と、既存リレーションシップの例）\n` +
@@ -319,6 +323,7 @@ const GRAPH_SYSTEM = [
   "- 既存ノードとまったく同じもの（同じ名前・同じラベル）は挙げないでください。",
   "- 既存ノードと同じものかもしれない別表記は、similarExistingNode にその既存ノード名、similarReason に理由を書いて挙げます。なければ空文字にします。",
   "- properties には、付けたラベルのプロパティ（と全ノード共通のプロパティ）のうち、文書に値が書かれているものだけを入れます。",
+  "- 選択肢が添えてあるプロパティ（選択型）は、選択肢のどれかをそのまま値にします。文書の記述がどの選択肢にも当てはまらないときは、そのプロパティは入れません。",
   "",
   "カテゴリノード：",
   "- 文書が個々の具体物ではなく、ある種類全体について言い切っている事実（例：「支柱はJIS S1039に基づく」＝すべての支柱について言えること）は、その種類を表すカテゴリノードを始点・終点にして挙げます。",
@@ -330,7 +335,7 @@ const GRAPH_SYSTEM = [
   "- startNode・endNode は、既存ノード名か、この回答で挙げたノード候補の name にします。",
   "- relationshipType には、既存リレーションシップタイプの日本語の名前（「AはB…」の形）をそのまま書きます。英名は書きません。始点ノードのラベルにペアの始点ラベル、終点ノードのラベルにペアの終点ラベルが含まれる組み合わせだけを挙げます。",
   "- 既存のリレーションシップと同じものは挙げないでください。",
-  "- properties には、そのタイプのプロパティのうち、文書に値が書かれているものだけを入れます。",
+  "- properties には、そのタイプのプロパティのうち、文書に値が書かれているものだけを入れます。選択肢が添えてあるもの（選択型）は、選択肢のどれかをそのまま値にし、当てはまらなければ入れません。",
   "- conditionSets には、その関係が成り立つ条件が文書にはっきり書かれているときだけ、そのタイプの「成立条件の項目」にある対象データ（variable）を使って値を入れます。条件がなければ空の配列にします。",
   "  - 1つのセットの中の条件は「かつ」です。「どれかを満たせば成立」という別々の条件の組は、セットを分けます（セット同士は「または」）。",
   `  - operator は ${CONDITION_OPERATORS.map((o) => `${o.value}（${o.label}）`).join("、")} のどれかです。`,
@@ -419,7 +424,7 @@ function graphContextText(ctx: GraphContext, implied: Map<string, string[]>): st
   const nodeText = sample.map((n) =>
     `- ${n.name}［${(n.labelIds ?? []).map((id) => labelName.get(id) ?? "?").join("・") || "ラベルなし"}］${n.aliases?.length ? `（別名: ${n.aliases.join("、")}）` : ""}`,
   ).join("\n") || "（なし）"
-  const projectKeys = propertyDefs.filter((d) => d.targetType === "project").map((d) => d.name)
+  const projectKeys = propertyDefs.filter((d) => d.targetType === "project").map(propLabel)
   const impliedText = [...implied].map(([x, ys]) =>
     `- 「${labelName.get(x) ?? "?"}」を付けたノードには、これまで必ず ${ys.map((y) => `「${labelName.get(y) ?? "?"}」`).join("")} も付いています`,
   ).join("\n") || "（なし）"
