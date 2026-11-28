@@ -134,7 +134,7 @@ export async function checkSchema(raws: SchemaRaw[], ctx: SchemaContext): Promis
   // ── タイプ名の書き方：決まりに合わないものは、まとめて書き直させる。直らなかったものは画面で警告する ──
   const offNaming = raws.flatMap((r) => r.relationshipTypes ?? []).filter((t) => relTypeNameIssue(t.name))
   if (offNaming.length > 0) {
-    const fixed = await rewriteRelTypeNames(offNaming, relTypes)
+    const fixed = await rewriteRelTypeNames(offNaming, relTypes, ctx.signal)
     let rewritten = 0
     offNaming.forEach((t, i) => {
       const name = fixed[i]?.trim()
@@ -336,6 +336,7 @@ export async function checkSchema(raws: SchemaRaw[], ctx: SchemaContext): Promis
 async function rewriteRelTypeNames(
   items: { name: string; description: string; sourceLabel: string; targetLabel: string }[],
   relTypes: RelationshipType[],
+  signal?: AbortSignal,
 ): Promise<string[]> {
   const system = [
     "あなたはナレッジグラフのスキーマを点検します。リレーションシップタイプの名前を、意味を変えずに決まりの形に書き直してください。",
@@ -363,7 +364,7 @@ async function rewriteRelTypeNames(
           },
         },
       },
-    })
+    }, signal)
   const out: string[] = items.map(() => "")
   for (const r of raw.results ?? []) if (r.index >= 1 && r.index <= items.length) out[r.index - 1] = r.name ?? ""
   return out
@@ -413,7 +414,7 @@ async function findInverseParaphrases(
   const list = cands.map((c, i) =>
     `候補${i + 1}：${c.name}（${refName(c.source, c.sourceName)}→${refName(c.target, c.targetName)}）`).join("\n")
   const raw = await callStructured<{ results: { candidate: number; paraphraseOf: string; reason: string }[] }>(
-    INVERSE_CHECK_SYSTEM, `【既存タイプ】\n${existing}\n\n【候補】\n${list}`, INVERSE_CHECK_FORMAT)
+    INVERSE_CHECK_SYSTEM, `【既存タイプ】\n${existing}\n\n【候補】\n${list}`, INVERSE_CHECK_FORMAT, ctx.signal)
   const drop = new Map<string, { of: string; reason: string }>()
   for (const r of raw.results ?? []) {
     const c = cands[r.candidate - 1]
@@ -463,6 +464,15 @@ function toConditionSets(
   return { sets: normalizeConditionSets(sets), dropped }
 }
 
+// 文書から読んだプロパティの値のうち、既存の値と違うもの（設定の提案にするもの）。表記揺れだけの違いは除く
+export function propertyChanges(found: Record<string, string>, current: Record<string, string> | undefined): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const [k, v] of Object.entries(found)) {
+    if (normalizeName(String(current?.[k] ?? "")) !== normalizeName(v)) out[k] = v
+  }
+  return out
+}
+
 export function checkGraph(raws: GraphRaw[], ctx: GraphContext, implied: Map<string, string[]>): GraphCheckResult {
   const { labels, relTypes, nodes, relationships, propertyDefs } = ctx
   const notes: string[] = []
@@ -491,6 +501,8 @@ export function checkGraph(raws: GraphRaw[], ctx: GraphContext, implied: Map<str
   let noCategoryLabel = 0
   let suggested = 0
   let droppedNodeProps = 0
+  // 既存ノード id → そのノードへのプロパティ設定の提案（同じノードは1つにまとめる）
+  const proposalByNode = new Map<string, NodeCandidate>()
   for (const raw of raws) for (const n of raw.nodes ?? []) {
     const name = n.name.trim()
     const key = normalizeName(name)
@@ -502,11 +514,6 @@ export function checkGraph(raws: GraphRaw[], ctx: GraphContext, implied: Map<str
       else noCategoryLabel++
     }
     const sameName = liveNodeByName(nodes, name)
-    // 同じ名前・同じラベルの既存ノードがあれば登録済み
-    if (sameName.some((x) => sameSet(x.labelIds ?? [], labelIds))) {
-      rejected.add("ノード", name, "同じ名前・同じラベルの既存ノードがある")
-      continue
-    }
     const setKey = `${key}|${[...labelIds].sort().join(",")}`
     const keys = nodeKeysOf(labelIds)
     const props: Record<string, string> = {}
@@ -517,6 +524,29 @@ export function checkGraph(raws: GraphRaw[], ctx: GraphContext, implied: Map<str
         : null
       if (fitted) props[p.key] = fitted
       else droppedNodeProps++
+    }
+    // 同じ名前・同じラベルの既存ノードがあれば登録済み。文書に、そのノードの今の値と違うプロパティの値が
+    // 書かれていれば、その既存ノードにプロパティを設定する提案にする（設定するかは人が決める）
+    const existing = sameName.find((x) => sameSet(x.labelIds ?? [], labelIds))
+    if (existing) {
+      const proposal = propertyChanges(props, existing.properties)
+      if (Object.keys(proposal).length === 0) {
+        rejected.add("ノード", name, "同じ名前・同じラベルの既存ノードがある")
+        continue
+      }
+      const dupProposal = proposalByNode.get(existing.id)
+      if (dupProposal) { dupProposal.properties = { ...proposal, ...dupProposal.properties }; continue }
+      const cand: NodeCandidate = {
+        id: newId(), status: "pending", name: existing.name, sourceText: n.sourceText ?? "", labelIds: existing.labelIds ?? [],
+        properties: proposal,
+        currentProperties: { ...(existing.properties ?? {}) },
+        existingNodeId: existing.id,
+        evidence: n.evidence ?? "",
+        similarNodeId: null, similarReason: "",
+      }
+      proposalByNode.set(existing.id, cand)
+      nodeCands.push(cand)
+      continue
     }
     const dup = byKey.get(setKey)
     if (dup) { dup.properties = { ...props, ...dup.properties }; continue }
@@ -540,6 +570,7 @@ export function checkGraph(raws: GraphRaw[], ctx: GraphContext, implied: Map<str
     nodeCands.push(cand)
   }
   if (rejected.count("ノード")) notes.push(`既存ノードと同じ名前・同じラベルだった ${rejected.count("ノード")} 件はノード候補から外しました。`)
+  if (proposalByNode.size) notes.push(`既存ノード ${proposalByNode.size} 件について、文書に書かれたプロパティの値を設定する提案を出しました。ノードのタブで確認してください。`)
   if (suggested) notes.push(`既存ノードの実績から見て、付いているはずのラベルが足りないノード候補が ${suggested} 件あります。ノードのタブで確認してください。`)
   if (noCategoryLabel) notes.push(`予約ラベル「${CATEGORY_LABEL_NAME}」がプロジェクトにないため、カテゴリノード ${noCategoryLabel} 件に「${CATEGORY_LABEL_NAME}」を付けられませんでした。`)
   if (droppedNodeProps) notes.push(`付けたラベルのプロパティにない値と、選択型の選択肢に当たらない値 ${droppedNodeProps} 件は、ノード候補に入れませんでした。`)
@@ -554,13 +585,14 @@ export function checkGraph(raws: GraphRaw[], ctx: GraphContext, implied: Map<str
   // ラベルペアの照合に使うラベル。ノード候補は、実績から足りないとわかったラベルも含めて見る
   // （付け忘れだけで外さないため。足りないラベルは画面で警告し、人が付けるかを決める）
   const nodeById = new Map(nodes.map((x) => [x.id, x]))
-  const candById = new Map(nodeCands.map((x) => [x.id, x]))
+  const candById = new Map(nodeCands.filter((x) => !x.existingNodeId).map((x) => [x.id, x]))
   const labelsOfRef = (ref: NodeRef): string[] => ref.kind === "node"
     ? nodeById.get(ref.id)?.labelIds ?? []
     : [...(candById.get(ref.id)?.labelIds ?? []), ...(candById.get(ref.id)?.suggestedLabelIds ?? [])]
 
   // ── リレーションシップ候補 ──
-  const existingKeys = new Set(relationships.map((r) => `${r.startNodeId}|${r.relTypeId}|${r.endNodeId}`))
+  const existingByKey = new Map(relationships.map((r) => [`${r.startNodeId}|${r.relTypeId}|${r.endNodeId}`, r]))
+  let relProposals = 0
   const relCands: RelationshipCandidate[] = []
   const seen = new Set<string>()
   let unresolved = 0
@@ -592,11 +624,6 @@ export function checkGraph(raws: GraphRaw[], ctx: GraphContext, implied: Map<str
     const key = `${start.kind}:${start.id}|${type.id}|${end.kind}:${end.id}`
     if (seen.has(key)) continue
     seen.add(key)
-    if (start.kind === "node" && end.kind === "node" && existingKeys.has(`${start.id}|${type.id}|${end.id}`)) {
-      alreadyRels++
-      rejected.add("リレーションシップ", summary, "同じリレーションシップがもうある")
-      continue
-    }
     // プロパティは、そのタイプのプロパティ定義にある名前だけ
     const keys = new Set(propertyDefs.filter((d) => d.targetType === "relationshipType" && d.targetId === type.id).map((d) => d.name))
     const props: Record<string, string> = {}
@@ -608,6 +635,24 @@ export function checkGraph(raws: GraphRaw[], ctx: GraphContext, implied: Map<str
       if (fitted) props[p.key] = fitted
       else droppedRelProps++
     }
+    // 同じリレーションシップがもうあれば登録済み。今の値と違うプロパティの値が文書にあれば、設定の提案にする
+    const existingRel = start.kind === "node" && end.kind === "node" ? existingByKey.get(`${start.id}|${type.id}|${end.id}`) : undefined
+    if (existingRel) {
+      const proposal = propertyChanges(props, existingRel.properties)
+      if (Object.keys(proposal).length === 0) {
+        alreadyRels++
+        rejected.add("リレーションシップ", summary, "同じリレーションシップがもうある")
+        continue
+      }
+      relProposals++
+      relCands.push({
+        id: newId(), status: "pending", start, relTypeId: type.id, end, evidence: r.evidence ?? "",
+        properties: proposal,
+        currentProperties: { ...(existingRel.properties ?? {}) },
+        existingRelationshipId: existingRel.id,
+      })
+      continue
+    }
     const { sets, dropped } = toConditionSets(r.conditionSets ?? [], type)
     droppedConditions += dropped
     relCands.push({
@@ -617,6 +662,7 @@ export function checkGraph(raws: GraphRaw[], ctx: GraphContext, implied: Map<str
     })
   }
   if (alreadyRels) notes.push(`既存と同じリレーションシップ ${alreadyRels} 件は候補から外しました。`)
+  if (relProposals) notes.push(`既存のリレーションシップ ${relProposals} 件について、文書に書かれたプロパティの値を設定する提案を出しました。リレーションシップのタブで確認してください。`)
   if (unresolved) notes.push(`始点・終点のノードかタイプがスキーマ・候補に見つからなかった ${unresolved} 件は候補から外しました。`)
   if (offPair) notes.push(`始点・終点のノードのラベルが、タイプのラベルペアに合わなかった ${offPair} 件は候補から外しました。`)
   if (droppedRelProps) notes.push(`タイプのプロパティにない値と、選択型の選択肢に当たらない値 ${droppedRelProps} 件は、リレーションシップ候補に入れませんでした。`)

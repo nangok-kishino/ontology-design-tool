@@ -8,7 +8,7 @@
 // 【実行済みは直さない】登録したものと候補の中身がずれるため。
 
 import { normalizeConditionSets } from "./graph-types"
-import { EDITABLE_FIELDS, PROPERTY_DATA_TYPES, type CandidateKind, type Extraction } from "./llm-analysis-types"
+import { EDITABLE_FIELDS, PROPERTY_DATA_TYPES, isPropertyProposal, type CandidateKind, type Extraction } from "./llm-analysis-types"
 
 export type CandidateEditRequest = {
   edit?: { kind?: string; id?: string; fields?: Record<string, unknown> }
@@ -88,7 +88,10 @@ export function applyCandidateEdit(extraction: Extraction, body: CandidateEditRe
     const restored = Object.fromEntries(Object.entries(original ?? {}).map(([k, v]) => [k, v ?? undefined]))
     next = { ...rest, ...restored } as AnyCandidate
   } else {
-    const allowed = EDITABLE_FIELDS[kind] as readonly string[]
+    // 既存ノード・既存リレーションシップへのプロパティ設定の提案は、設定先を変えられない（プロパティと根拠だけ）
+    const allowed: readonly string[] = isPropertyProposal(target as { existingNodeId?: string; existingRelationshipId?: string })
+      ? ["properties", "evidence"]
+      : EDITABLE_FIELDS[kind]
     const original = { ...(target.original ?? {}) }
     const changes: Record<string, unknown> = {}
     for (const [field, raw] of Object.entries(body.edit?.fields ?? {})) {

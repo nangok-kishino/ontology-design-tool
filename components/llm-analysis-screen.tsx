@@ -9,11 +9,18 @@
 // 登録する前に、候補は［修正］で直せる（components/llm-candidate-edit-dialog.tsx）。直した内容は解析結果に保存し、
 // AI の元の案も残すので、見比べたり元に戻したりできる。
 // 登録まわりの考え方は lib/llm-analysis.ts の先頭を参照。
+//
+// 解析には、その解析だけに使う「個別の指示」を付けられる（例：表のマトリクスの関係をどのタイプで表すか）。
+// 解析した文書は、文書一覧の［LLMで再解析］で、抽出対象と個別の指示を選び直してもう一度解析できる
+// （スキーマ候補を登録したあとにグラフデータを抽出し直す、など）。未処理の候補だけが置き換わる。
+// 解析中・再解析中は［中断］で止められる。中断したものは保存しない。
+// 既存ノード・既存リレーションシップに当たったものは、文書にあるプロパティの値を設定する提案として出す。
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
-import { AlertTriangle, ArrowLeft, FileText, Loader2, Pencil, RotateCw, Sparkles, Trash2, UploadCloud } from "lucide-react"
+import { AlertTriangle, ArrowLeft, FileText, Loader2, MessageSquareText, Pencil, Sparkles, Square, Trash2, UploadCloud } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
+import { Textarea } from "@/components/ui/textarea"
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { TopBar } from "@/components/top-bar"
 import { LabelChip, LabelChips } from "@/components/label-chip"
@@ -25,7 +32,7 @@ import type { GraphNode, Label, LabelPair, PropertyDef, RelationshipType } from 
 import { CandidateEditDialog, type EditableCandidate } from "@/components/llm-candidate-edit-dialog"
 import { formatCondition } from "@/lib/relation-conditions"
 import {
-  LLM_ANALYSIS_MODEL_LABEL, relTypeNameIssue,
+  LLM_ANALYSIS_MODEL_LABEL, MAX_INSTRUCTION_CHARS, isPropertyProposal, relTypeNameIssue,
   type ConditionSlotCandidate, type Extraction, type ExtractionSummary, type LabelCandidate, type LabelRef,
   type NodeCandidate, type NodeRef, type PropertyCandidate, type RelTypeCandidate, type RelTypeRef,
   type RelationshipCandidate,
@@ -52,6 +59,13 @@ const SKIP: ActionOption = { id: "skip", name: "見送り" }
 
 type Update = { id: string; outcome: string; resultLabelId?: string; resultRelTypeId?: string; resultNodeId?: string }
 
+// 解析の中断（サーバは中断したとき 499 を返す）
+const ABORTED_STATUS = 499
+const ABORTED_MESSAGE = "解析を中断しました。結果は保存していません。"
+const isAbortError = (err: unknown) => err instanceof DOMException && err.name === "AbortError"
+const INSTRUCTION_PLACEHOLDER =
+  "例：品質表のマトリクス（要求品質×品質特性）で○・△が付いている組は、リレーションシップタイプ「AはBで担保される」で表してください。"
+
 async function readError(res: Response, fallback: string): Promise<string> {
   try {
     const data = await res.json()
@@ -74,6 +88,12 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
   const fileInputRef = useRef<HTMLInputElement>(null)
   const [analyzing, setAnalyzing] = useState(false)
   const [analyzeError, setAnalyzeError] = useState<string | null>(null)
+  const [analyzeInfo, setAnalyzeInfo] = useState<string | null>(null)
+  // この解析だけに使う個別の指示
+  const [instruction, setInstruction] = useState("")
+  // 実行中の解析（グラフデータ抽出のやり直しを含む）の中断用。同時に動くのは1つだけ
+  const runRef = useRef<{ controller: AbortController; runId: string } | null>(null)
+  const [cancelling, setCancelling] = useState(false)
   const [deleteTarget, setDeleteTarget] = useState<ExtractionSummary | null>(null)
   const [deleting, setDeleting] = useState(false)
 
@@ -91,7 +111,15 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
   const [rowErrors, setRowErrors] = useState<Record<string, string>>({})
   const [showDone, setShowDone] = useState(false)
   const [executing, setExecuting] = useState(false)
-  const [rerunning, setRerunning] = useState(false)
+  // 文書一覧の［LLMで再解析］。ダイアログで抽出対象と個別の指示を選び直す
+  const [reanalyzeDialog, setReanalyzeDialog] = useState<
+    { target: ExtractionSummary; schema: boolean; graph: boolean; instruction: string } | null
+  >(null)
+  const [reanalyzing, setReanalyzing] = useState<ExtractionSummary | null>(null)
+  // 再解析が終わったときに、どの解析結果を開いているか（終わるまでに画面を移っていることがある）
+  const currentIdRef = useRef<string | null>(null)
+  const [reanalyzeError, setReanalyzeError] = useState<string | null>(null)
+  const [reanalyzeInfo, setReanalyzeInfo] = useState<string | null>(null)
   const [detailError, setDetailError] = useState<string | null>(null)
 
   // ─── 照合に使う既存データ ───
@@ -128,12 +156,14 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
 
   useEffect(() => {
     if (projectLoading) return
-    setList([]); setCurrent(null); setFile(null); setAnalyzeError(null)
+    setList([]); setCurrent(null); setFile(null); setAnalyzeError(null); setAnalyzeInfo(null); setInstruction("")
   }, [projectId, projectLoading])
 
   useEffect(() => {
     if (active && projectId) { fetchList(); fetchExisting() }
   }, [active, projectId, fetchList, fetchExisting])
+
+  useEffect(() => { currentIdRef.current = current?.id ?? null }, [current])
 
   const resetDetailState = () => {
     setActions({}); setNameEdits({}); setEditing(null); setSkipSuggested({}); setRowErrors({}); setDetailError(null); setShowDone(false)
@@ -154,19 +184,47 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
     }
   }
 
-  const canAnalyze = (useSchema || useGraph) && !!file && !analyzing
+  const instructionTooLong = instruction.trim().length > MAX_INSTRUCTION_CHARS
+  const canAnalyze = (useSchema || useGraph) && !!file && !analyzing && !reanalyzing && !instructionTooLong
+
+  // 解析1回分の中断の用意。runId はサーバに中断の印を付けてもらうときに使う
+  const startRun = () => {
+    const run = { controller: new AbortController(), runId: crypto.randomUUID() }
+    runRef.current = run
+    return run
+  }
+  const endRun = (run: { runId: string }) => {
+    if (runRef.current?.runId === run.runId) runRef.current = null
+    setCancelling(false)
+  }
+  // ［中断］。要求を打ち切り、サーバにも中断の印を付けてもらう（要求の打ち切りがサーバに伝わらない環境でも止まるように）
+  const handleCancel = () => {
+    const run = runRef.current
+    if (!run || !projectId) return
+    setCancelling(true)
+    run.controller.abort()
+    fetch("/api/extractions/cancel", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ projectId, runId: run.runId }),
+    }).catch(() => { /* 印を付けられなくても、画面側は止めてある */ })
+  }
 
   const handleAnalyze = async () => {
     if (!projectId || !file || !(useSchema || useGraph)) return
     setAnalyzing(true)
     setAnalyzeError(null)
+    setAnalyzeInfo(null)
+    const run = startRun()
     try {
       const form = new FormData()
       form.append("file", file)
       form.append("projectId", projectId)
       form.append("schema", String(useSchema))
       form.append("graph", String(useGraph))
-      const res = await fetch("/api/extractions", { method: "POST", body: form })
+      form.append("instruction", instruction.trim())
+      form.append("runId", run.runId)
+      const res = await fetch("/api/extractions", { method: "POST", body: form, signal: run.controller.signal })
+      if (res.status === ABORTED_STATUS) { setAnalyzeInfo(ABORTED_MESSAGE); return }
       if (!res.ok) { setAnalyzeError(await readError(res, "解析に失敗しました")); return }
       const data: Extraction = await res.json()
       resetDetailState()
@@ -174,8 +232,10 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
       setTab(firstTab(data))
       fetchList()
     } catch (err) {
-      setAnalyzeError(err instanceof Error ? err.message : String(err))
+      if (isAbortError(err)) setAnalyzeInfo(ABORTED_MESSAGE)
+      else setAnalyzeError(err instanceof Error ? err.message : String(err))
     } finally {
+      endRun(run)
       setAnalyzing(false)
     }
   }
@@ -292,7 +352,11 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
       if (sameNameType(t)) return [SKIP, { id: "addPair", name: "既存タイプにペア追加" }]
       return [SKIP, { id: "new", name: "新規タイプ登録" }, ...(t.similarTypeId && typeById.has(t.similarTypeId) ? [{ id: "addPair", name: "既存タイプにペア追加" }] : [])]
     }
-    if (kind === "nodes") return [SKIP, { id: "new", name: "新規ノード登録" }]
+    if (kind === "nodes") {
+      if ((c as NodeCandidate).existingNodeId) return [SKIP, { id: "setProps", name: "既存ノードにプロパティ設定" }]
+      return [SKIP, { id: "new", name: "新規ノード登録" }]
+    }
+    if ((c as RelationshipCandidate).existingRelationshipId) return [SKIP, { id: "setProps", name: "既存にプロパティ設定" }]
     return [SKIP, { id: "register", name: "登録" }]
   }
   const actionOf = (id: string) => actions[id] ?? "skip"
@@ -490,8 +554,28 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
     }
   }
 
+  // 既存ノード・既存リレーションシップへのプロパティ設定。今の値に、提案の値を重ねて保存する（ほかのプロパティは変えない）
+  const setPropsOn = async (kind: "nodes" | "relationships", id: string, props: Record<string, string>) => {
+    const cur = await fetch(`/api/${kind}/${id}`)
+    if (!cur.ok) return { error: kind === "nodes" ? "既存ノードが見つかりません（削除された可能性があります）" : "既存のリレーションシップが見つかりません（削除された可能性があります）" }
+    const target = await cur.json() as { name?: string; properties?: Record<string, string> }
+    const res = await fetch(`/api/${kind}/${id}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ properties: { ...(target.properties ?? {}), ...props } }),
+    })
+    if (!res.ok) return { error: await readError(res, "プロパティを設定できませんでした") }
+    return { saved: await res.json() as { name?: string } }
+  }
+
   const runNodes = async (rows: NodeCandidate[], updates: Update[], errors: Record<string, string>) => {
     for (const c of rows) {
+      if (c.existingNodeId) {
+        const r = await setPropsOn("nodes", c.existingNodeId, c.properties)
+        if (r.error) { errors[c.id] = r.error; continue }
+        updates.push({ id: c.id, outcome: `既存ノード「${r.saved?.name ?? c.name}」にプロパティを設定`, resultNodeId: c.existingNodeId })
+        continue
+      }
       const res = await fetch("/api/nodes", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -510,6 +594,12 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
 
   const runRelationships = async (rows: RelationshipCandidate[], updates: Update[], errors: Record<string, string>) => {
     for (const c of rows) {
+      if (c.existingRelationshipId) {
+        const r = await setPropsOn("relationships", c.existingRelationshipId, c.properties ?? {})
+        if (r.error) { errors[c.id] = r.error; continue }
+        updates.push({ id: c.id, outcome: "既存のリレーションシップにプロパティを設定" })
+        continue
+      }
       const s = resolveNodeRef(c.start)
       const e = resolveNodeRef(c.end)
       if (s.pendingCand || e.pendingCand) {
@@ -537,19 +627,56 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
     }
   }
 
-  const handleRerunGraph = async () => {
-    if (!current) return
-    setRerunning(true)
-    setDetailError(null)
+  // ［LLMで再解析］。抽出対象は、スキーマを抽出済みならグラフデータ、まだならスキーマを初めに選んでおく
+  // （設計→抽出の順。スキーマ候補を登録したあとにグラフデータを抽出し直すのがいちばん多い使い方のため）。
+  // 個別の指示は前回のものを初期値にする
+  const openReanalyze = (target: ExtractionSummary) => {
+    setReanalyzeError(null); setReanalyzeInfo(null)
+    setReanalyzeDialog({
+      target, schema: !target.targets.schema, graph: target.targets.schema, instruction: target.instruction ?? "",
+    })
+  }
+
+  const handleReanalyze = async () => {
+    const d = reanalyzeDialog
+    if (!d || !projectId) return
+    setReanalyzeDialog(null)
+    setReanalyzing(d.target)
+    setReanalyzeError(null); setReanalyzeInfo(null)
+    const run = startRun()
     try {
-      const res = await fetch(`/api/extractions/${current.id}/graph`, { method: "POST" })
-      if (!res.ok) { setDetailError(await readError(res, "グラフデータ抽出に失敗しました")); return }
-      setCurrent(await res.json())
+      const res = await fetch(`/api/extractions/${d.target.id}/reanalyze`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ schema: d.schema, graph: d.graph, instruction: d.instruction.trim(), runId: run.runId }),
+        signal: run.controller.signal,
+      })
+      if (res.status === ABORTED_STATUS) { setReanalyzeInfo(`${ABORTED_MESSAGE}これまでの候補はそのまま残っています。`); return }
+      if (!res.ok) { setReanalyzeError(await readError(res, "再解析に失敗しました")); return }
+      const data: Extraction = await res.json()
+      // 終わったら、その解析結果を開く（ほかの解析結果を見ているときは、そのままにする）
+      const openId = currentIdRef.current
+      if (!openId || openId === data.id) {
+        resetDetailState()
+        setCurrent(data)
+        setTab(firstTab(data))
+      }
       fetchList()
+    } catch (err) {
+      if (isAbortError(err)) setReanalyzeInfo(`${ABORTED_MESSAGE}これまでの候補はそのまま残っています。`)
+      else setReanalyzeError(err instanceof Error ? err.message : String(err))
     } finally {
-      setRerunning(false)
+      endRun(run)
+      setReanalyzing(null)
     }
   }
+
+  // ［中断］ボタン（解析中・再解析中に出す）
+  const CancelButton = ({ className }: { className?: string }) => (
+    <Button size="sm" variant="outline" className={cn("h-7 gap-1.5 bg-transparent", className)} onClick={handleCancel} disabled={cancelling}>
+      {cancelling ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Square className="h-3 w-3 fill-current" />}
+      中断
+    </Button>
+  )
 
   // ─── 表示部品 ───
   const ActionSelect = ({ kind, c }: { kind: Tab; c: { id: string; status: string; outcome?: string; original?: Record<string, unknown> } }) => {
@@ -679,6 +806,31 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
     )
   }
 
+  // 既存ノード・既存リレーションシップへのプロパティ設定の提案の印
+  const ProposalBadge = () => (
+    <span className="mb-1 inline-block rounded bg-sky-100 px-1.5 py-0.5 text-[11px] font-medium text-sky-800 dark:bg-sky-950 dark:text-sky-200">
+      既存にプロパティ設定
+    </span>
+  )
+  // プロパティの値。設定の提案では、今の値も並べる（上書きになるものは目立たせる）
+  const PropValues = ({ props, current: cur, proposal }: { props: Record<string, string>; current?: Record<string, string>; proposal: boolean }) => (
+    <>
+      {Object.entries(props).map(([k, v]) => {
+        const before = proposal ? (cur?.[k] ?? "") : ""
+        return (
+          <span key={k} className="mt-1 block text-xs text-muted-foreground">
+            {k}：
+            {proposal && (before
+              ? <span className="text-amber-700 dark:text-amber-400">{before} → </span>
+              : <span>（未設定）→ </span>)}
+            <span className={cn(proposal && "font-medium text-foreground")}>{v}</span>
+            {proposal && before && <span className="ml-1 text-amber-700 dark:text-amber-400">（上書き）</span>}
+          </span>
+        )
+      })}
+    </>
+  )
+
   const NodeRefCell = ({ r }: { r: NodeRef }) => {
     const n = resolveNodeRef(r)
     return (
@@ -752,6 +904,21 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
                   )}
                 </div>
 
+                <div className="space-y-1.5">
+                  <label htmlFor="llm-instruction" className="text-sm font-medium text-foreground">
+                    個別の指示<span className="ml-1.5 text-xs font-normal text-muted-foreground">（任意。この解析だけに使います）</span>
+                  </label>
+                  <Textarea id="llm-instruction" rows={3} value={instruction} disabled={analyzing}
+                    placeholder={INSTRUCTION_PLACEHOLDER}
+                    onChange={(e) => setInstruction(e.target.value)} />
+                  <p className="text-xs text-muted-foreground">
+                    文書のどの部分を、どのラベル・リレーションシップタイプ・プロパティで表すかを指定できます。グラフデータ抽出では、指定したタイプにプロパティ・成立条件の項目が定義されていれば、その値も提案します。登録済みでないラベル・タイプ・プロパティは、グラフデータ抽出では使えません（先にスキーマ抽出で候補にして登録してください）。
+                  </p>
+                  {instructionTooLong && (
+                    <p className="text-xs text-destructive">個別の指示は{MAX_INSTRUCTION_CHARS.toLocaleString()}文字以下にしてください</p>
+                  )}
+                </div>
+
                 <input
                   ref={fileInputRef}
                   type="file"
@@ -795,10 +962,36 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
                   </Button>
                 </div>
 
-                {analyzing && <p className="text-xs text-muted-foreground">解析中です。長い文書は数分かかります。</p>}
+                {analyzing && (
+                  <div className="flex items-center gap-3">
+                    <p className="text-xs text-muted-foreground">
+                      {cancelling ? "中断しています…" : "解析中です。長い文書は数分かかります。"}
+                    </p>
+                    <CancelButton />
+                  </div>
+                )}
+                {analyzeInfo && <p className="text-sm text-muted-foreground">{analyzeInfo}</p>}
                 {analyzeError && <p className="text-sm text-destructive">{analyzeError}</p>}
               </CardContent>
             </Card>
+
+            {(reanalyzing || reanalyzeInfo || reanalyzeError) && (
+              <div className="flex flex-wrap items-center gap-3 rounded-lg border border-purple-200 bg-purple-50 px-4 py-2.5 text-sm dark:border-purple-900 dark:bg-purple-950/30">
+                {reanalyzing ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin text-purple-700 dark:text-purple-300" />
+                    <span className="text-foreground">
+                      {cancelling ? "中断しています…" : `「${reanalyzing.sourceDocName}」を再解析しています。長い文書は数分かかります。`}
+                    </span>
+                    <CancelButton />
+                  </>
+                ) : reanalyzeError ? (
+                  <span className="text-destructive">{reanalyzeError}</span>
+                ) : (
+                  <span className="text-muted-foreground">{reanalyzeInfo}</span>
+                )}
+              </div>
+            )}
 
             {!current ? (
             <section className="space-y-2">
@@ -815,23 +1008,39 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
                       <th className="px-3 py-2 text-left font-medium">抽出対象</th>
                       <th className="px-3 py-2 text-left font-medium">解析日</th>
                       <th className="px-3 py-2 text-left font-medium">残っている候補</th>
-                      <th className="w-24 px-3 py-2" />
+                      <th className="w-44 px-3 py-2" />
                     </tr>
                   </thead>
                   <tbody>
                     {list.map((e) => (
-                      <tr key={e.id} className="cursor-pointer border-t border-border hover:bg-muted/40" onClick={() => openExtraction(e.id)}>
+                      <tr key={e.id} className="cursor-pointer border-t border-border hover:bg-muted/40"
+                        onClick={() => { if (reanalyzing?.id !== e.id) openExtraction(e.id) }}>
                         <td className="px-3 py-2 font-medium text-foreground">{e.sourceDocName}</td>
                         <td className="px-3 py-2 text-xs text-muted-foreground">
                           {[e.targets.schema && "スキーマ", e.targets.graph && "グラフデータ"].filter(Boolean).join("・")}
                         </td>
-                        <td className="px-3 py-2 text-xs text-muted-foreground">{new Date(e.createdAt).toLocaleString("ja-JP")}</td>
+                        <td className="px-3 py-2 text-xs text-muted-foreground">
+                          {new Date(e.reanalyzedAt ?? e.createdAt).toLocaleString("ja-JP")}
+                          {e.reanalyzedAt && <span className="ml-1">（再解析）</span>}
+                        </td>
                         <td className="px-3 py-2">{e.pending}件</td>
-                        <td className="px-3 py-2 text-right" onClick={(ev) => ev.stopPropagation()}>
-                          <Button size="sm" variant="ghost" className="h-7 w-7 p-0 text-muted-foreground"
-                            aria-label={`${e.sourceDocName}の解析結果を削除`} onClick={() => setDeleteTarget(e)}>
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </Button>
+                        <td className="px-3 py-2" onClick={(ev) => ev.stopPropagation()}>
+                          <div className="flex items-center justify-end gap-1.5">
+                            <Button size="sm"
+                              className="h-7 gap-1.5 whitespace-nowrap border-0 px-2.5 text-xs font-semibold text-white shadow-sm transition-opacity hover:opacity-90 disabled:opacity-50"
+                              style={{ background: "linear-gradient(135deg, #be185d 0%, #7e22ce 50%, #4c1d95 100%)" }}
+                              disabled={!e.hasText || analyzing || !!reanalyzing}
+                              title={e.hasText ? "抽出対象と個別の指示を選び直して、LLMでもう一度解析します" : "この解析結果には文書の本文が残っていないため、再解析できません（ファイルを指定して解析し直してください）"}
+                              onClick={() => openReanalyze(e)}>
+                              {reanalyzing?.id === e.id
+                                ? <><Loader2 className="h-3.5 w-3.5 animate-spin" />再解析中...</>
+                                : <><Sparkles className="h-3.5 w-3.5" />LLMで再解析</>}
+                            </Button>
+                            <Button size="sm" variant="ghost" className="h-7 w-7 p-0 text-muted-foreground"
+                              aria-label={`${e.sourceDocName}の解析結果を削除`} disabled={reanalyzing?.id === e.id} onClick={() => setDeleteTarget(e)}>
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </Button>
+                          </div>
                         </td>
                       </tr>
                     ))}
@@ -855,12 +1064,6 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
                   <span className="text-xs text-muted-foreground">利用モデル：{LLM_ANALYSIS_MODEL_LABEL}</span>
                 </div>
                 <div className="flex shrink-0 items-center gap-3">
-                  {!current.targets.graph && (
-                    <Button size="sm" variant="outline" className="h-8 gap-1.5 bg-transparent" onClick={handleRerunGraph} disabled={rerunning || executing}>
-                      {rerunning ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RotateCw className="h-3.5 w-3.5" />}
-                      グラフデータ抽出を実行
-                    </Button>
-                  )}
                   <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
                     <input type="checkbox" checked={showDone} onChange={(e) => setShowDone(e.target.checked)} />
                     処理済みも表示
@@ -870,6 +1073,14 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
                   </Button>
                 </div>
               </div>
+
+              {current.instruction && (
+                <div className="flex items-start gap-2 border-b border-border px-5 py-2 text-xs">
+                  <MessageSquareText className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                  <span className="shrink-0 text-muted-foreground">個別の指示：</span>
+                  <span className="whitespace-pre-wrap text-foreground">{current.instruction}</span>
+                </div>
+              )}
 
               <div className="flex gap-1 border-b border-border px-3">
                 {tabsOf(current).map((t) => (
@@ -904,14 +1115,9 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
               )}
 
               {(tab === "nodes" || tab === "relationships") && (
-                <div className="mx-5 mt-3 flex items-center justify-between gap-3 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-200">
-                  <span>
-                    グラフデータは登録済みのスキーマだけで抽出しています。スキーマ候補を登録したあとにやり直すと、新しいラベル・タイプを使った候補も出ます。未処理のノード・リレーションシップ候補は置き換わります。
-                  </span>
-                  <Button size="sm" variant="outline" className="h-7 shrink-0 gap-1.5 bg-transparent" onClick={handleRerunGraph} disabled={rerunning || executing}>
-                    {rerunning ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RotateCw className="h-3.5 w-3.5" />}
-                    グラフデータ抽出をやり直す
-                  </Button>
+                <div className="mx-5 mt-3 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-200">
+                  グラフデータは登録済みのスキーマだけで抽出しています。スキーマ候補を登録したあと、文書一覧の［LLMで再解析］でグラフデータを抽出し直すと、新しいラベル・タイプを使った候補も出ます（未処理のノード・リレーションシップ候補は置き換わります）。
+                  {current.targets.graph && " 既存ノード・既存のリレーションシップに当たったものは、文書にあるプロパティの値を設定する提案として出ます。"}
                 </div>
               )}
 
@@ -1084,6 +1290,7 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
                   {tab === "nodes" && (tabRows as NodeCandidate[]).map((c) => (
                     <tr key={c.id} className={rowClass(c)}>
                       <td className={tdClass}>
+                        {c.existingNodeId && <ProposalBadge />}
                         {NameCell({ c })}
                         {c.sourceText && normalizeName(c.sourceText) !== normalizeName(c.name) && (
                           <span className="mt-0.5 block text-xs text-muted-foreground">文書の表記：{c.sourceText}</span>
@@ -1107,12 +1314,14 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
                             </span>
                           </label>
                         )}
-                        {Object.entries(c.properties).map(([k, v]) => (
-                          <span key={k} className="mt-1 block text-xs text-muted-foreground">{k}：{v}</span>
-                        ))}
+                        {PropValues({ props: c.properties, current: c.currentProperties, proposal: !!c.existingNodeId })}
                       </td>
                       <td className={tdClass}>
-                        {c.similarNodeId && nodeById.has(c.similarNodeId) ? (
+                        {c.existingNodeId ? (
+                          <span className="text-xs text-muted-foreground">
+                            既存ノードと同じ名前・同じラベルです。文書に書かれたプロパティの値を、このノードに設定する提案です
+                          </span>
+                        ) : c.similarNodeId && nodeById.has(c.similarNodeId) ? (
                           <>
                             <LabelChips names={(nodeById.get(c.similarNodeId)!.labelIds ?? []).map(labelName)} />
                             <span className="mt-1 block text-sm text-foreground">{nodeById.get(c.similarNodeId)!.name}</span>
@@ -1128,15 +1337,14 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
                     <tr key={c.id} className={rowClass(c)}>
                       <td className={tdClass}>{NodeRefCell({ r: c.start })}</td>
                       <td className={tdClass}>
+                        {c.existingRelationshipId && <ProposalBadge />}
                         <span className="text-foreground">{typeById.get(c.relTypeId)?.name ?? "（削除済み）"}</span>
-                        {pairMismatch(c) && (
+                        {!c.existingRelationshipId && pairMismatch(c) && (
                           <span className="mt-1 flex items-center gap-1 text-xs text-amber-600 dark:text-amber-400">
                             <AlertTriangle className="h-3 w-3" />ラベルペアに合いません
                           </span>
                         )}
-                        {Object.entries(c.properties ?? {}).map(([k, v]) => (
-                          <span key={k} className="mt-1 block text-xs text-muted-foreground">{k}：{v}</span>
-                        ))}
+                        {PropValues({ props: c.properties ?? {}, current: c.currentProperties, proposal: !!c.existingRelationshipId })}
                         {(c.conditionSets ?? []).map((set, i) => {
                           const slots = typeById.get(c.relTypeId)?.conditions ?? []
                           const text = Object.entries(set)
@@ -1176,6 +1384,69 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
         </div>
       )}
 
+      <Dialog open={!!reanalyzeDialog} onOpenChange={(v) => { if (!v) setReanalyzeDialog(null) }}>
+        <DialogContent className="sm:max-w-xl">
+          <DialogHeader>
+            <DialogTitle>LLMで再解析</DialogTitle>
+          </DialogHeader>
+          {reanalyzeDialog && (
+            <div className="space-y-4">
+              <p className="flex items-center gap-1.5 text-sm text-foreground">
+                <FileText className="h-4 w-4 shrink-0" /><span className="truncate">{reanalyzeDialog.target.sourceDocName}</span>
+              </p>
+              <div className="space-y-1.5">
+                <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-sm">
+                  <span className="font-medium text-foreground">抽出対象</span>
+                  <label className="flex items-center gap-2">
+                    <input type="checkbox" checked={reanalyzeDialog.schema}
+                      onChange={(e) => setReanalyzeDialog({ ...reanalyzeDialog, schema: e.target.checked })} />
+                    スキーマ抽出
+                  </label>
+                  <label className="flex items-center gap-2">
+                    <input type="checkbox" checked={reanalyzeDialog.graph}
+                      onChange={(e) => setReanalyzeDialog({ ...reanalyzeDialog, graph: e.target.checked })} />
+                    グラフデータ抽出
+                  </label>
+                </div>
+                {!(reanalyzeDialog.schema || reanalyzeDialog.graph) && (
+                  <p className="text-xs text-amber-600 dark:text-amber-400">抽出対象を1つ以上選んでください</p>
+                )}
+                <p className="text-xs text-muted-foreground">
+                  前回の抽出対象：{[reanalyzeDialog.target.targets.schema && "スキーマ", reanalyzeDialog.target.targets.graph && "グラフデータ"].filter(Boolean).join("・")}。
+                  選んだ抽出の未処理の候補は、新しい結果で置き換わります。登録・処理済みの候補は残ります。
+                  グラフデータは登録済みのスキーマだけで抽出します。
+                </p>
+              </div>
+              <div className="space-y-1.5">
+                <label htmlFor="llm-reanalyze-instruction" className="text-sm font-medium text-foreground">
+                  個別の指示<span className="ml-1.5 text-xs font-normal text-muted-foreground">（任意）</span>
+                </label>
+                <Textarea id="llm-reanalyze-instruction" rows={4} value={reanalyzeDialog.instruction}
+                  placeholder={INSTRUCTION_PLACEHOLDER}
+                  onChange={(e) => setReanalyzeDialog({ ...reanalyzeDialog, instruction: e.target.value })} />
+                <p className="text-xs text-muted-foreground">
+                  前回の指示を初期値にしています。空にすると指示なしで解析します。
+                </p>
+                {reanalyzeDialog.instruction.trim().length > MAX_INSTRUCTION_CHARS && (
+                  <p className="text-xs text-destructive">個別の指示は{MAX_INSTRUCTION_CHARS.toLocaleString()}文字以下にしてください</p>
+                )}
+              </div>
+            </div>
+          )}
+          <DialogFooter>
+            <Button variant="outline" className="bg-transparent" onClick={() => setReanalyzeDialog(null)}>キャンセル</Button>
+            <Button
+              className="gap-1.5 border-0 font-semibold text-white shadow-md transition-opacity hover:opacity-90 disabled:opacity-50"
+              style={{ background: "linear-gradient(135deg, #be185d 0%, #7e22ce 50%, #4c1d95 100%)" }}
+              disabled={!reanalyzeDialog || !(reanalyzeDialog.schema || reanalyzeDialog.graph)
+                || reanalyzeDialog.instruction.trim().length > MAX_INSTRUCTION_CHARS}
+              onClick={handleReanalyze}>
+              <Sparkles className="h-4 w-4" />LLMで再解析する
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       <Dialog open={!!deleteTarget} onOpenChange={(v) => { if (!v && !deleting) setDeleteTarget(null) }}>
         <DialogContent>
           <DialogHeader><DialogTitle>解析結果を削除</DialogTitle></DialogHeader>
@@ -1199,7 +1470,7 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
           initialLabelIds={editing.kind === "nodes" ? candLabelIds(editingCandidate as NodeCandidate) : undefined}
           ctx={{
             labels: sortedLabels, labelName, relTypes: orderedTypes, propertyDefs, nodes,
-            labelCands: current?.labels ?? [], nodeCands: current?.nodes ?? [],
+            labelCands: current?.labels ?? [], nodeCands: (current?.nodes ?? []).filter((n) => !isPropertyProposal(n)),
           }}
           onClose={() => setEditing(null)}
           onSave={async (fields) => {

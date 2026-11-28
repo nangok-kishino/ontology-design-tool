@@ -24,6 +24,10 @@ export type SchemaContext = {
   nodes?: GraphNode[]
   relationships?: Relationship[]
   propertyDefs?: PropertyDef[]
+  // この解析だけに使う、利用者からの個別の指示（例：「表のマトリクスの関係は○○のタイプで表す」）
+  instruction?: string
+  // 解析の中断。中断されたら LLM の呼び出しを打ち切る（lib/llm-client.ts）
+  signal?: AbortSignal
 }
 export type GraphContext = SchemaContext & {
   nodes: GraphNode[]
@@ -146,6 +150,33 @@ const NAME_EN_GUIDE = [
   "- 英名は日本語の名前と同じ意味にし、タイプの英名も始点→終点の向きで読める形にします。",
   "- 英名を書くのは nameEn の欄だけです。始点・終点・付け先など、既存のラベルやタイプを指す欄には日本語の名前を書きます。",
 ].join("\n")
+
+// ───────────────────────── 個別の指示 ─────────────────────────
+
+// 利用者が解析ごとに書く指示。文書の読み方（どの表をどう表すか、どのタイプを使うか）を利用者が決められるようにする。
+// 決まり（スキーマにないものは使わない、タイプ名の書き方、出力の形など）は、指示があっても変えない。
+function instructionBlock(instruction: string | undefined, stage: "schema" | "graph"): string {
+  const text = instruction?.trim()
+  if (!text) return ""
+  const rules = stage === "graph"
+    ? [
+      "- 指示でリレーションシップタイプやラベルが指定されているときは、それを使って表します。指定されたタイプの説明や実例と合わなくても、始点・終点のラベルペアに合っていれば、指示を優先します。",
+      "- 指示に関係するタイプ・ラベルに、プロパティや成立条件の項目が定義されていて、文書にその値が書かれているときは、必ず値を入れます（表の記号（○・△など）や数値も、そのまま値になりえます）。",
+      "- ただし、既存スキーマにないラベル・リレーションシップタイプ・プロパティは、指示があっても使えません。指示どおりに表せない部分は挙げません。",
+    ]
+    : [
+      "- 指示で表し方（どのラベル・タイプ・プロパティで表すか）が指定されているときは、それに合わせて候補を挙げます。指示で指定された既存の定義で足りるものは、新しい候補にしません。",
+      "- 指示を表すのに足りないラベル・リレーションシップタイプ・プロパティ定義・成立条件の項目があれば、候補として挙げます。",
+    ]
+  return [
+    "【この解析での個別の指示】（利用者からの指示です。上の一般的な指示より優先して従ってください）",
+    text,
+    "",
+    "個別の指示の扱い：",
+    ...rules,
+    "- 出力の形、リレーションシップタイプ名の書き方、能動／受動の言い換えを挙げない決まりは、指示があっても変わりません。",
+  ].join("\n") + "\n\n"
+}
 
 // ───────────────────────── スキーマ抽出 ─────────────────────────
 
@@ -298,8 +329,11 @@ function schemaContextText({ labels, relTypes, nodes = [], relationships = [], p
 export async function extractSchemaRaw(text: string, ctx: SchemaContext): Promise<SchemaRaw[]> {
   const chunks = splitText(text)
   const context = schemaContextText(ctx)
+  const instruction = instructionBlock(ctx.instruction, "schema")
   return mapChunks(chunks, (chunk, i) =>
-    callStructured<SchemaRaw>(SCHEMA_SYSTEM, `${context}\n\n【文書】${partLabel(i, chunks.length)}\n${chunk}`, SCHEMA_FORMAT))
+    callStructured<SchemaRaw>(
+      SCHEMA_SYSTEM, `${context}\n\n${instruction}【文書】${partLabel(i, chunks.length)}\n${chunk}`, SCHEMA_FORMAT, ctx.signal,
+    ), ctx.signal)
 }
 
 // ───────────────────────── グラフデータ抽出 ─────────────────────────
@@ -440,6 +474,9 @@ function graphContextText(ctx: GraphContext, implied: Map<string, string[]>): st
 export async function extractGraphRaw(text: string, ctx: GraphContext, implied: Map<string, string[]>): Promise<GraphRaw[]> {
   const chunks = splitText(text)
   const context = graphContextText(ctx, implied)
+  const instruction = instructionBlock(ctx.instruction, "graph")
   return mapChunks(chunks, (chunk, i) =>
-    callStructured<GraphRaw>(GRAPH_SYSTEM, `${context}\n\n【文書】${partLabel(i, chunks.length)}\n${chunk}`, GRAPH_FORMAT))
+    callStructured<GraphRaw>(
+      GRAPH_SYSTEM, `${context}\n\n${instruction}【文書】${partLabel(i, chunks.length)}\n${chunk}`, GRAPH_FORMAT, ctx.signal,
+    ), ctx.signal)
 }

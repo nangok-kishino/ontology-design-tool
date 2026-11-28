@@ -119,8 +119,13 @@ export type NodeCandidate = CandidateBase & {
   similarNodeId: string | null
   similarReason: string
   resultNodeId?: string
+  // 既存ノード（同じ名前・同じラベル）に当たったときは、新しいノードではなく
+  // 「文書に書かれたプロパティの値を、その既存ノードに設定する」提案になる。
+  // properties は設定する値（今の値と違うものだけ）、currentProperties は解析した時点の既存ノードの値
+  existingNodeId?: string
+  currentProperties?: Record<string, string>
 }
-export type NodeAction = "skip" | "new"
+export type NodeAction = "skip" | "new" | "setProps"
 
 export type NodeRef = { kind: "node"; id: string } | { kind: "candidate"; id: string }
 
@@ -132,8 +137,15 @@ export type RelationshipCandidate = CandidateBase & {
   properties?: Record<string, string>
   // 成立条件（条件セットの並び。セットの中は「かつ」、セット同士は「または」）。キーは条件項目の id
   conditionSets?: RelationshipConditions[]
+  // 既存のリレーションシップ（同じ始点・タイプ・終点）に当たったときは、プロパティの値を設定する提案になる（ノードと同じ）
+  existingRelationshipId?: string
+  currentProperties?: Record<string, string>
 }
-export type RelationshipAction = "skip" | "register"
+export type RelationshipAction = "skip" | "register" | "setProps"
+
+// 既存ノード・既存リレーションシップへのプロパティ設定の提案か（このときは、直せるのはプロパティと根拠だけ）
+export const isPropertyProposal = (c: { existingNodeId?: string; existingRelationshipId?: string }) =>
+  !!(c.existingNodeId || c.existingRelationshipId)
 
 // ─── チェックで外した候補 ───
 // 抽出（LLM が文書から挙げたもの）とチェック（それを照らし合わせて候補に残すか決めるもの）を
@@ -162,14 +174,21 @@ export type CandidateKind = keyof typeof EDITABLE_FIELDS
 
 export type ExtractionTargets = { schema: boolean; graph: boolean }
 
+// 個別の指示の長さの上限（文字数）
+export const MAX_INSTRUCTION_CHARS = 4000
+
 export type Extraction = {
   id: string
   projectId: string
   sourceDocName: string
   targets: ExtractionTargets
   model: string
-  // 文書の本文。グラフデータ抽出をやり直すときに使う（一覧・詳細の応答には含めない）
+  // 文書の本文。再解析するときに使う（一覧・詳細の応答には含めない）
   text?: string
+  // 解析のときに利用者が書いた個別の指示（なければ無し）。再解析したときは、そのときの指示に置き換える
+  instruction?: string
+  // 最後に再解析した日時（文書一覧の［LLMで再解析］）
+  reanalyzedAt?: string
   labels: LabelCandidate[]
   relTypes: RelTypeCandidate[]
   // 以前の解析結果には無い（読むときは ?? [] で扱う）
@@ -187,8 +206,10 @@ export type Extraction = {
 }
 
 // 一覧用の要約
-export type ExtractionSummary = Pick<Extraction, "id" | "sourceDocName" | "targets" | "createdAt" | "createdBy"> & {
+export type ExtractionSummary = Pick<Extraction, "id" | "sourceDocName" | "targets" | "createdAt" | "createdBy" | "instruction" | "reanalyzedAt"> & {
   pending: number
+  // 本文が残っているか（残っていない以前の解析結果は再解析できない）
+  hasText: boolean
 }
 
 export function pendingCount(

@@ -6,6 +6,7 @@
 // 直した内容は解析結果の候補そのものに保存する（PATCH /api/extractions/[id] の edit）。
 // 直した欄の AI の元の案はサーバ側で original に残り、ここで見比べたり「AIの案に戻す」で戻したりできる。
 // 入力の作りは、登録後に直す画面（ノード管理・リレーションシップ管理など）に揃えている。
+// 既存ノード・既存リレーションシップへのプロパティ設定の提案は、設定先を変えられないので、プロパティだけを直す。
 
 import { useMemo, useState } from "react"
 import { Loader2, Plus, RotateCcw, Trash2 } from "lucide-react"
@@ -22,7 +23,7 @@ import { ConditionValueList, hasIncompleteConditions } from "@/components/condit
 import { formatCondition } from "@/lib/relation-conditions"
 import type { GraphNode, Label, PropertyDef, RelationshipConditions, RelationshipType } from "@/lib/graph-types"
 import {
-  PROPERTY_DATA_TYPES, relTypeNameIssue,
+  PROPERTY_DATA_TYPES, isPropertyProposal, relTypeNameIssue,
   type CandidateKind, type ConditionSlotCandidate, type LabelCandidate, type LabelRef, type NodeCandidate,
   type NodeRef, type PropertyCandidate, type RelTypeCandidate, type RelationshipCandidate,
 } from "@/lib/llm-analysis-types"
@@ -118,6 +119,9 @@ export function CandidateEditDialog({
   const [error, setError] = useState<string | null>(null)
 
   const labelById = useMemo(() => new Map(ctx.labels.map((l) => [l.id, l])), [ctx.labels])
+  // 既存ノード・既存リレーションシップへのプロパティ設定の提案（直せるのはプロパティだけ）
+  const proposal = isPropertyProposal(c as NodeCandidate & RelationshipCandidate)
+  const currentProps = ((c as NodeCandidate | RelationshipCandidate).currentProperties ?? {}) as Record<string, string>
   const typeById = useMemo(() => new Map(ctx.relTypes.map((t) => [t.id, t])), [ctx.relTypes])
   const nodeById = useMemo(() => new Map(ctx.nodes.map((n) => [n.id, n])), [ctx.nodes])
   const nodeCandById = useMemo(() => new Map(ctx.nodeCands.map((n) => [n.id, n])), [ctx.nodeCands])
@@ -242,6 +246,10 @@ export function CandidateEditDialog({
       const allowed = new Set(applicableProps.map((p) => p.name))
       return Object.fromEntries(Object.entries(vals).filter(([k, v]) => allowed.has(k) && v.trim() !== ""))
     }
+    if (proposal) {
+      put("properties", keepApplicable(values), (c as NodeCandidate | RelationshipCandidate).properties ?? {})
+      return f
+    }
     if (kind === "conditionSlots") put("variable", name.trim())
     else if (kind !== "relationships") put("name", name.trim())
     if (kind === "labels" || kind === "relTypes") put("nameEn", nameEn.trim())
@@ -301,7 +309,7 @@ export function CandidateEditDialog({
   return (
     <Dialog open onOpenChange={(o) => { if (!o) onClose() }}>
       <DialogContent className="sm:max-w-xl">
-        <DialogHeader><DialogTitle>{KIND_NAME[kind]}を修正</DialogTitle></DialogHeader>
+        <DialogHeader><DialogTitle>{proposal ? "プロパティ設定の提案を修正" : `${KIND_NAME[kind]}を修正`}</DialogTitle></DialogHeader>
         <div className="max-h-[65vh] space-y-3 overflow-y-auto pr-1">
           {originalEntries.length > 0 && (
             <div className="space-y-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 py-2 text-xs text-sky-900 dark:border-sky-900 dark:bg-sky-950/40 dark:text-sky-100">
@@ -320,8 +328,22 @@ export function CandidateEditDialog({
             </div>
           )}
 
+          {proposal && (
+            <div className="space-y-1 rounded-lg border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+              <p>
+                {kind === "nodes"
+                  ? <>既存ノード「<span className="font-medium text-foreground">{str("name")}</span>」に設定するプロパティの値です。</>
+                  : <>既存のリレーションシップ（{typeById.get(str("relTypeId"))?.name ?? "（削除済み）"}）に設定するプロパティの値です。</>}
+                空にした項目は設定しません（今の値のまま）。
+              </p>
+              {Object.keys(currentProps).length > 0 && (
+                <p>今の値：{Object.entries(currentProps).map(([k, v]) => `${k}＝${v}`).join("、")}</p>
+              )}
+            </div>
+          )}
+
           {/* 名前（リレーションシップ以外） */}
-          {kind !== "relationships" && (
+          {kind !== "relationships" && !proposal && (
             <div className="space-y-1.5">
               <FieldLabel className="text-sm font-medium">
                 {kind === "conditionSlots" ? "対象データ" : kind === "nodes" ? "ノード名" : "名前"} <span className="text-destructive">*</span>
@@ -388,7 +410,7 @@ export function CandidateEditDialog({
           )}
 
           {/* ノード：ラベルとプロパティ */}
-          {kind === "nodes" && (
+          {kind === "nodes" && !proposal && (
             <div className="space-y-1.5">
               <FieldLabel className="text-sm font-medium">ラベル</FieldLabel>
               <div className="flex flex-wrap gap-1.5">
@@ -412,7 +434,7 @@ export function CandidateEditDialog({
           )}
 
           {/* リレーションシップ：タイプ・始点・終点・成立条件・根拠 */}
-          {kind === "relationships" && (
+          {kind === "relationships" && !proposal && (
             <>
               <div className="space-y-1.5">
                 <FieldLabel className="text-sm font-medium">リレーションシップタイプ <span className="text-destructive">*</span></FieldLabel>

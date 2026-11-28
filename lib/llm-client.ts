@@ -9,17 +9,39 @@ const CHUNK_CHARS = 30000
 // 同時に投げる回数
 const CONCURRENCY = 3
 
+// 解析を中断したときに投げる。API ルートはこれを受けたら、結果を保存せずに中断を返す。
+export class AnalysisAbortedError extends Error {
+  constructor() {
+    super("解析を中断しました")
+    this.name = "AnalysisAbortedError"
+  }
+}
+
+export function throwIfAborted(signal?: AbortSignal) {
+  if (signal?.aborted) throw new AnalysisAbortedError()
+}
+
 // JSON スキーマで形を決めて答えさせる（構造化出力）。長い出力になりうるのでストリームで受ける。
-export async function callStructured<T>(system: string, user: string, schema: Record<string, unknown>): Promise<T> {
+// signal が中断されたら、LLM の呼び出しをその場で打ち切る（AnalysisAbortedError を投げる）。
+export async function callStructured<T>(
+  system: string, user: string, schema: Record<string, unknown>, signal?: AbortSignal,
+): Promise<T> {
+  throwIfAborted(signal)
   const client = new Anthropic()
-  const stream = client.messages.stream({
-    model: LLM_ANALYSIS_MODEL,
-    max_tokens: 64000,
-    output_config: { effort: "high", format: { type: "json_schema", schema } },
-    system,
-    messages: [{ role: "user", content: user }],
-  })
-  const message = await stream.finalMessage()
+  let message: Anthropic.Message
+  try {
+    const stream = client.messages.stream({
+      model: LLM_ANALYSIS_MODEL,
+      max_tokens: 64000,
+      output_config: { effort: "high", format: { type: "json_schema", schema } },
+      system,
+      messages: [{ role: "user", content: user }],
+    }, { signal })
+    message = await stream.finalMessage()
+  } catch (error) {
+    if (signal?.aborted) throw new AnalysisAbortedError()
+    throw error
+  }
   if (message.stop_reason === "refusal") {
     throw new Error("LLM がこの文書の解析を断りました")
   }
@@ -50,11 +72,15 @@ export function splitText(text: string): string[] {
   return chunks
 }
 
-export async function mapChunks<T>(chunks: string[], fn: (chunk: string, index: number) => Promise<T>): Promise<T[]> {
+// signal が中断されたら、まだ始めていない部分は LLM に渡さない
+export async function mapChunks<T>(
+  chunks: string[], fn: (chunk: string, index: number) => Promise<T>, signal?: AbortSignal,
+): Promise<T[]> {
   const results: T[] = new Array(chunks.length)
   let next = 0
   const workers = Array.from({ length: Math.min(CONCURRENCY, chunks.length) }, async () => {
     while (true) {
+      throwIfAborted(signal)
       const i = next++
       if (i >= chunks.length) return
       results[i] = await fn(chunks[i], i)
