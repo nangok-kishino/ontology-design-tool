@@ -22,6 +22,7 @@ import { DragRow, ListDndContext } from "@/components/list-dnd"
 import { LabelChips } from "@/components/label-chip"
 import { RelationshipAddDialog } from "@/components/relationship-add-dialog"
 import { RelationshipDetailPanel } from "@/components/relationship-detail-panel"
+import { BulkEditDialog } from "@/components/bulk-edit-dialog"
 import { cn } from "@/lib/utils"
 import { ORDER_STEP, orderBetween, placeAt, sortByOrder } from "@/lib/organize"
 import { normalizeName } from "@/lib/normalize"
@@ -29,7 +30,7 @@ import { deriveGraphConfirmation } from "@/lib/graph-confirmation"
 import { conditionSetsOf, relTypeAllows } from "@/lib/graph-types"
 import type { GraphNode, Label, PropertyDef, Relationship, RelationshipType } from "@/lib/graph-types"
 import {
-  AlertTriangle, CheckCircle2, Loader2, Plus, Search, Trash2, X,
+  AlertTriangle, CheckCircle2, Loader2, Plus, Search, SlidersHorizontal, Trash2, X,
 } from "lucide-react"
 import { useProject } from "@/app/project-context"
 import { useListOrder } from "@/components/use-list-order"
@@ -65,6 +66,7 @@ export function RelationshipsScreen({ active }: { active?: boolean }) {
   const [filterState, setFilterState] = useState<"all" | ConfirmFilter>("all")
   const [onlyMismatch, setOnlyMismatch] = useState(false)
   const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set())
+  const [showBulkEdit, setShowBulkEdit] = useState(false)
   const [confirming, setConfirming] = useState(false)
   const [unconfirming, setUnconfirming] = useState(false)
 
@@ -405,6 +407,10 @@ export function RelationshipsScreen({ active }: { active?: boolean }) {
                   確認を取り消す
                 </Button>
               )}
+              <Button size="sm" variant="outline" className="h-7 gap-1.5 bg-transparent"
+                onClick={() => setShowBulkEdit(true)}>
+                <SlidersHorizontal className="h-3.5 w-3.5" />まとめて設定
+              </Button>
               <Button size="sm" variant="outline"
                 className="h-7 gap-1.5 bg-transparent text-muted-foreground hover:text-destructive"
                 onClick={() => setShowBulkDelete(true)}>
@@ -531,6 +537,17 @@ export function RelationshipsScreen({ active }: { active?: boolean }) {
         orderedTypes={orderedTypes} labelName={labelName}
         initialTypeId={typeFilter !== ALL ? typeFilter : undefined}
         onCreated={handleCreated} />
+
+      {/* まとめて設定（出典・プロパティ） */}
+      {showBulkEdit && targets.length > 0 && (
+        <BulkEditDialog kind="relationships" targets={targets} propertyDefs={propertyDefs} labelName={labelName}
+          relTypeName={(id) => relTypes.find((t) => t.id === id)?.name ?? "（削除済み）"}
+          onClose={() => setShowBulkEdit(false)}
+          onUpdated={(items) => {
+            const byId = new Map(items.map((r) => [r.id, r as Relationship]))
+            setRelationships((prev) => prev.map((r) => byId.get(r.id) ?? r))
+          }} />
+      )}
 
       {/* まとめて削除 */}
       <Dialog open={showBulkDelete} onOpenChange={setShowBulkDelete}>

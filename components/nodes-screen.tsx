@@ -30,11 +30,12 @@ import { deriveGraphConfirmation } from "@/lib/graph-confirmation"
 import type { GraphNode, Label, PropertyDef } from "@/lib/graph-types"
 import { recordsSources } from "@/lib/node-sources"
 import { SynonymInput } from "@/components/synonym-input"
+import { BulkEditDialog } from "@/components/bulk-edit-dialog"
 import { NodeNameCheckDialog } from "@/components/node-name-check-dialog"
 import { LabelChip, LabelChips } from "@/components/label-chip"
 import {
   ArrowDown, ArrowUp, ArrowUpDown, CheckCircle2, FileText, Loader2, Lock, Merge, Plus, Search, Tags,
-  Trash2, Undo2, X,
+  SlidersHorizontal, Trash2, Undo2, X,
 } from "lucide-react"
 import { useProject } from "@/app/project-context"
 import { useListOrder } from "@/components/use-list-order"
@@ -83,6 +84,7 @@ export function NodesScreen({ initialSelectedLabelId, active }: {
 
   const [filterState, setFilterState] = useState<"all" | ConfirmFilter>("all")
   const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set())
+  const [showBulkEdit, setShowBulkEdit] = useState(false)
   const [confirming, setConfirming] = useState(false)
   const [unconfirming, setUnconfirming] = useState(false)
 
@@ -641,6 +643,10 @@ export function NodesScreen({ initialSelectedLabelId, active }: {
                   確認を取り消す
                 </Button>
               )}
+              <Button size="sm" variant="outline" className="h-7 gap-1.5 bg-transparent"
+                onClick={() => setShowBulkEdit(true)}>
+                <SlidersHorizontal className="h-3.5 w-3.5" />まとめて設定
+              </Button>
               <Button size="sm" variant="outline"
                 className="h-7 gap-1.5 bg-transparent text-muted-foreground hover:text-destructive"
                 onClick={() => { setBulkDeleteError(null); setShowBulkDelete(true) }}>
@@ -913,6 +919,16 @@ export function NodesScreen({ initialSelectedLabelId, active }: {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {/* まとめて設定（出典・プロパティ） */}
+      {showBulkEdit && targets.length > 0 && (
+        <BulkEditDialog kind="nodes" targets={targets} propertyDefs={propertyDefs} labelName={labelName}
+          onClose={() => setShowBulkEdit(false)}
+          onUpdated={(items) => {
+            const byId = new Map(items.map((n) => [n.id, n as GraphNode]))
+            setNodes((prev) => prev.map((n) => byId.get(n.id) ?? n))
+          }} />
+      )}
 
       {/* まとめて削除 */}
       <Dialog open={showBulkDelete} onOpenChange={setShowBulkDelete}>
