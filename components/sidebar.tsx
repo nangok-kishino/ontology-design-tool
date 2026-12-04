@@ -4,12 +4,12 @@ import { useEffect, useState } from "react"
 import { useRouter } from "next/navigation"
 import { cn } from "@/lib/utils"
 import {
-  Boxes, ChevronsUpDown, FolderOpen, BookOpen, Search, LogOut, Lock, Settings, Sparkles, Tag, Waypoints,
+  Boxes, ChevronsUpDown, FileInput, FolderOpen, BookOpen, Search, LogOut, Lock, Settings, Tag, Waypoints,
 } from "lucide-react"
 import { useProject } from "@/app/project-context"
 import { ProjectSettingsDialog } from "@/components/project-settings-dialog"
 
-export type ScreenId = "llm-analysis" | "extraction-eval" | "labels" | "rel-types" | "label-synonyms" | "schema-view" | "nodes" | "relationships" | "graph-view" | "export" | "knowledge-scope" | "ontology-info"
+export type ScreenId = "llm-analysis" | "extraction-eval" | "labels" | "rel-types" | "label-synonyms" | "schema-view" | "nodes" | "relationships" | "table-import" | "graph-view" | "export" | "knowledge-scope" | "ontology-info"
 
 type NavItem = { id: ScreenId; label: string; ai?: boolean }
 type NavGroup = { label: string; icon: React.ElementType; items: NavItem[] }
@@ -17,10 +17,11 @@ type NavGroup = { label: string; icon: React.ElementType; items: NavItem[] }
 const navGroups: NavGroup[] = [
   // ラベル付きプロパティグラフの画面。データモデルの経緯は docs/graph-model.md を参照。
   {
-    label: "AI活用",
-    icon: Sparkles,
+    label: "データ取り込み",
+    icon: FileInput,
     items: [
       { id: "llm-analysis", label: "LLMによる解析", ai: true },
+      { id: "table-import", label: "SO部品摘要表の取り込み" },
       // 一時的な画面。抽出の精度検証が済んだら外す
       { id: "extraction-eval", label: "抽出の精度検証（一時）", ai: true },
     ],

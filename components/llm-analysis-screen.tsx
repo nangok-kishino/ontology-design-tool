@@ -865,7 +865,7 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
 
   return (
     <div className="flex h-full flex-col">
-      <TopBar group="AI活用" title="LLMによる解析" />
+      <TopBar group="データ取り込み" title="LLMによる解析" />
 
       {!currentProject ? (
         <p className="p-6 text-center text-sm text-muted-foreground">プロジェクトを選択してください</p>

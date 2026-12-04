@@ -30,3 +30,18 @@ export function groupBy<T>(items: T[], keyOf: (item: T) => string): T[][] {
   }
   return [...map.values()]
 }
+
+// データベースから「要求が多すぎる」（429）が返ったときは、待ってから送り直す。
+// 件数の多い一括登録で、途中で止まらないようにするため
+export async function retryThrottled<T>(fn: () => Promise<T>, attempts = 12): Promise<T> {
+  for (let i = 0; ; i++) {
+    try {
+      return await fn()
+    } catch (e) {
+      const err = e as { code?: number; retryAfterInMs?: number }
+      if (err?.code !== 429 || i >= attempts - 1) throw e
+      const wait = Math.max(err.retryAfterInMs ?? 0, Math.min(8000, 250 * 2 ** i))
+      await new Promise((r) => setTimeout(r, wait))
+    }
+  }
+}
