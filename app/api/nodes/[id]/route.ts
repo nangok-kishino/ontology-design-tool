@@ -8,6 +8,8 @@ import { CONTAINERS, type GraphNode, type Relationship } from "@/lib/graph-types
 import { syncNodeCopies } from "@/lib/relationship-copies"
 import { cleanSourceDocNames } from "@/lib/node-sources"
 import { backfillNodeSources } from "@/lib/node-sources-server"
+import { applyNodeNameRule } from "@/lib/node-name-rule"
+import { codeNameLabels } from "@/lib/node-name-rule-server"
 
 const CONTAINER = CONTAINERS.nodes
 
@@ -54,11 +56,15 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
     if ("error" in access) return access.error
 
     const actor = getPrincipalName(request)
-    const name = body.name !== undefined ? trimName(body.name) : existing.name
-    if (!name) return NextResponse.json({ error: "ノード名を入力してください" }, { status: 400 })
+    const typedName = body.name !== undefined ? trimName(body.name) : existing.name
+    if (!typedName) return NextResponse.json({ error: "ノード名を入力してください" }, { status: 400 })
     const labelIds: string[] = Array.isArray(body.labelIds)
       ? [...new Set(body.labelIds.filter((v: unknown) => typeof v === "string"))] as string[]
       : (existing.labelIds ?? [])
+    // ノード名の制約（ラベルの「ノード名は半角の英数字・記号だけ」）：全角を半角に直し空白を除く。合わなければ保存しない
+    const rule = applyNodeNameRule(typedName, labelIds, await codeNameLabels(existing.projectId))
+    if (!rule.ok) return NextResponse.json({ error: rule.error }, { status: 400 })
+    const name = rule.name
     const normalized = normalizeName(name)
 
     const merged: GraphNode = {

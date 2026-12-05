@@ -26,6 +26,7 @@ import { TopBar } from "@/components/top-bar"
 import { LabelChip, LabelChips } from "@/components/label-chip"
 import { cn } from "@/lib/utils"
 import { normalizeName } from "@/lib/normalize"
+import { appendJoined } from "@/lib/node-name-rule"
 import { useProject } from "@/app/project-context"
 import { useListOrder } from "@/components/use-list-order"
 import type { GraphNode, Label, LabelPair, PropertyDef, RelationshipType } from "@/lib/graph-types"
@@ -554,15 +555,22 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
     }
   }
 
-  // 既存ノード・既存リレーションシップへのプロパティ設定。今の値に、提案の値を重ねて保存する（ほかのプロパティは変えない）
-  const setPropsOn = async (kind: "nodes" | "relationships", id: string, props: Record<string, string>) => {
+  // 既存ノード・既存リレーションシップへのプロパティ設定。今の値に、提案の値を重ねて保存する（ほかのプロパティは変えない）。
+  // appendKeys のプロパティ（ノード名の制約が入ったラベルのノード）は、上書きせず、実行する時点の値に「／」でつないで足す
+  const setPropsOn = async (kind: "nodes" | "relationships", id: string, props: Record<string, string>, appendKeys: string[] = []) => {
     const cur = await fetch(`/api/${kind}/${id}`)
     if (!cur.ok) return { error: kind === "nodes" ? "既存ノードが見つかりません（削除された可能性があります）" : "既存のリレーションシップが見つかりません（削除された可能性があります）" }
     const target = await cur.json() as { name?: string; properties?: Record<string, string> }
     const res = await fetch(`/api/${kind}/${id}`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ properties: { ...(target.properties ?? {}), ...props } }),
+      body: JSON.stringify({
+        properties: {
+          ...(target.properties ?? {}),
+          ...Object.fromEntries(Object.entries(props).map(([k, v]) =>
+            [k, appendKeys.includes(k) ? appendJoined(target.properties?.[k], v) : v])),
+        },
+      }),
     })
     if (!res.ok) return { error: await readError(res, "プロパティを設定できませんでした") }
     return { saved: await res.json() as { name?: string } }
@@ -571,7 +579,7 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
   const runNodes = async (rows: NodeCandidate[], updates: Update[], errors: Record<string, string>) => {
     for (const c of rows) {
       if (c.existingNodeId) {
-        const r = await setPropsOn("nodes", c.existingNodeId, c.properties)
+        const r = await setPropsOn("nodes", c.existingNodeId, c.properties, c.appendKeys)
         if (r.error) { errors[c.id] = r.error; continue }
         updates.push({ id: c.id, outcome: `既存ノード「${r.saved?.name ?? c.name}」にプロパティを設定`, resultNodeId: c.existingNodeId })
         continue
@@ -813,18 +821,20 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
     </span>
   )
   // プロパティの値。設定の提案では、今の値も並べる（上書きになるものは目立たせる）
-  const PropValues = ({ props, current: cur, proposal }: { props: Record<string, string>; current?: Record<string, string>; proposal: boolean }) => (
+  const PropValues = ({ props, current: cur, proposal, appendKeys = [] }: { props: Record<string, string>; current?: Record<string, string>; proposal: boolean; appendKeys?: string[] }) => (
     <>
       {Object.entries(props).map(([k, v]) => {
         const before = proposal ? (cur?.[k] ?? "") : ""
+        // 「／」でつないで足すプロパティは、足したあとの値を出す
+        const append = proposal && !!before && appendKeys.includes(k)
         return (
           <span key={k} className="mt-1 block text-xs text-muted-foreground">
             {k}：
             {proposal && (before
               ? <span className="text-amber-700 dark:text-amber-400">{before} → </span>
               : <span>（未設定）→ </span>)}
-            <span className={cn(proposal && "font-medium text-foreground")}>{v}</span>
-            {proposal && before && <span className="ml-1 text-amber-700 dark:text-amber-400">（上書き）</span>}
+            <span className={cn(proposal && "font-medium text-foreground")}>{append ? appendJoined(before, v) : v}</span>
+            {proposal && before && <span className="ml-1 text-amber-700 dark:text-amber-400">{append ? "（「／」でつないで追記）" : "（上書き）"}</span>}
           </span>
         )
       })}
@@ -865,7 +875,7 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
 
   return (
     <div className="flex h-full flex-col">
-      <TopBar group="AI活用" title="LLMによる解析" />
+      <TopBar group="データ取り込み" title="LLMによる解析" />
 
       {!currentProject ? (
         <p className="p-6 text-center text-sm text-muted-foreground">プロジェクトを選択してください</p>
@@ -1314,7 +1324,7 @@ export function LlmAnalysisScreen({ active }: { active?: boolean }) {
                             </span>
                           </label>
                         )}
-                        {PropValues({ props: c.properties, current: c.currentProperties, proposal: !!c.existingNodeId })}
+                        {PropValues({ props: c.properties, current: c.currentProperties, proposal: !!c.existingNodeId, appendKeys: c.appendKeys })}
                       </td>
                       <td className={tdClass}>
                         {c.existingNodeId ? (

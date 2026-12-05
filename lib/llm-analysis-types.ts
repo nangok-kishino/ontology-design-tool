@@ -124,6 +124,9 @@ export type NodeCandidate = CandidateBase & {
   // properties は設定する値（今の値と違うものだけ）、currentProperties は解析した時点の既存ノードの値
   existingNodeId?: string
   currentProperties?: Record<string, string>
+  // 既存ノードの今の値に「／」でつないで足すプロパティ（ノード名の制約が入ったラベルのノード。lib/node-name-rule.ts）。
+  // ここに無いプロパティは、提案の値で上書きする
+  appendKeys?: string[]
 }
 export type NodeAction = "skip" | "new" | "setProps"
 

@@ -5,7 +5,7 @@ import type { ConfirmationEvent, Label, LabelPair, RelationshipType } from "./gr
 import { deriveConfirmationStatus } from "./confirmation"
 
 // ラベル編集で確認履歴の [edit] を積むべきフィールドを比較。
-// 対象: 名前(name)・英名(nameEn)・同義語(synonyms)・説明(description)・出典の記録(recordSources)
+// 対象: 名前(name)・英名(nameEn)・同義語(synonyms)・説明(description)・出典の記録(recordSources)・ノード名の制約(codeName)
 // groupId / order は整理の都合なので含めない（確認済みを無効化しない）。
 export function diffLabelFields(before: Label, after: Label): string[] {
   const changed: string[] = []
@@ -14,6 +14,7 @@ export function diffLabelFields(before: Label, after: Label): string[] {
   if ((before.synonyms ?? []).join("\n") !== (after.synonyms ?? []).join("\n")) changed.push("synonyms")
   if ((before.description ?? "") !== (after.description ?? "")) changed.push("description")
   if (!!before.recordSources !== !!after.recordSources) changed.push("recordSources")
+  if (!!before.codeName !== !!after.codeName) changed.push("codeName")
   return changed
 }
 
@@ -23,6 +24,7 @@ export const LABEL_FIELD_LABEL: Record<string, string> = {
   synonyms: "同義語",
   description: "説明",
   recordSources: "出典の記録",
+  codeName: "ノード名は半角の英数字・記号だけ",
   properties: "プロパティ",
 }
 

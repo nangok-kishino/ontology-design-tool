@@ -354,6 +354,8 @@ export function NodesScreen({ initialSelectedLabelId, active }: {
       }
       const updated: GraphNode = await res.json()
       setNodes((prev) => prev.map((n) => (n.id === updated.id ? updated : n)))
+      // ラベルの制約で名前が直されたときは、直した名前を欄に出す
+      setEditName(updated.name)
     } finally {
       setSaving(false)
     }

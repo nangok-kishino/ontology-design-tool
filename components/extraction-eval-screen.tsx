@@ -141,7 +141,7 @@ export function ExtractionEvalScreen({ active }: { active?: boolean }) {
 
   return (
     <div className="flex h-full flex-col">
-      <TopBar group="AI活用" title="抽出の精度検証（一時）" />
+      <TopBar group="データ取り込み" title="抽出の精度検証（一時）" />
       {!currentProject ? (
         <p className="p-6 text-center text-sm text-muted-foreground">プロジェクトを選択してください</p>
       ) : (
