@@ -48,6 +48,7 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
       nameEn: body.nameEn !== undefined ? body.nameEn : (existing.nameEn ?? ""),
       description: body.description ?? existing.description,
       recordSources: typeof body.recordSources === "boolean" ? body.recordSources : existing.recordSources,
+      codeName: typeof body.codeName === "boolean" ? body.codeName : existing.codeName,
       updatedBy: actor,
       updatedAt: new Date().toISOString(),
     }

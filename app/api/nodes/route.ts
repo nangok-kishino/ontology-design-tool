@@ -6,6 +6,8 @@ import { normalizeName, trimName } from "@/lib/normalize"
 import { CONTAINERS, type GraphNode } from "@/lib/graph-types"
 import { addSourceDocName, cleanSourceDocNames, recordsSources } from "@/lib/node-sources"
 import { recordingLabels } from "@/lib/node-sources-server"
+import { applyNodeNameRule } from "@/lib/node-name-rule"
+import { codeNameLabels } from "@/lib/node-name-rule-server"
 
 const CONTAINER = CONTAINERS.nodes
 
@@ -58,11 +60,15 @@ export async function POST(request: NextRequest) {
     const access = await checkProjectAccess(request, body.projectId)
     if ("error" in access) return access.error
 
-    const name = trimName(body.name ?? "")
-    if (!name) return NextResponse.json({ error: "ノード名を入力してください" }, { status: 400 })
+    const typedName = trimName(body.name ?? "")
+    if (!typedName) return NextResponse.json({ error: "ノード名を入力してください" }, { status: 400 })
     const labelIds: string[] = Array.isArray(body.labelIds)
       ? [...new Set(body.labelIds.filter((v: unknown) => typeof v === "string"))] as string[]
       : []
+    // ノード名の制約（ラベルの「ノード名は半角の英数字・記号だけ」）：全角を半角に直し空白を除く。合わなければ登録しない
+    const rule = applyNodeNameRule(typedName, labelIds, await codeNameLabels(body.projectId))
+    if (!rule.ok) return NextResponse.json({ error: rule.error }, { status: 400 })
+    const name = rule.name
     const normalized = normalizeName(name)
 
     const container = await getContainer(CONTAINER)

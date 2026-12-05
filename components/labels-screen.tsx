@@ -75,6 +75,7 @@ export function LabelsScreen({ initialSelectedId, active }: { initialSelectedId?
   const [newNameEn, setNewNameEn] = useState("")
   const [newSynonyms, setNewSynonyms] = useState<string[]>([])
   const [newRecordSources, setNewRecordSources] = useState(false)
+  const [newCodeName, setNewCodeName] = useState(false)
   const [newDesc, setNewDesc] = useState("")
   const [newGroupId, setNewGroupId] = useState<string | null>(null)
   const [adding, setAdding] = useState(false)
@@ -87,6 +88,7 @@ export function LabelsScreen({ initialSelectedId, active }: { initialSelectedId?
   const [editNameEn, setEditNameEn] = useState("")
   const [editSynonyms, setEditSynonyms] = useState<string[]>([])
   const [editRecordSources, setEditRecordSources] = useState(false)
+  const [editCodeName, setEditCodeName] = useState(false)
   const [editDesc, setEditDesc] = useState("")
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
@@ -139,6 +141,7 @@ export function LabelsScreen({ initialSelectedId, active }: { initialSelectedId?
     setEditNameEn(selected.nameEn ?? "")
     setEditSynonyms(selected.synonyms ?? [])
     setEditRecordSources(!!selected.recordSources)
+    setEditCodeName(!!selected.codeName)
     setEditDesc(selected.description ?? "")
     setEditGroupId(selected.groupId ?? null)
     setPropsDirty(false)
@@ -232,6 +235,7 @@ export function LabelsScreen({ initialSelectedId, active }: { initialSelectedId?
   const openAddDialog = () => {
     setNewName(""); setNewNameEn(""); setNewSynonyms([]); setNewDesc("")
     setNewRecordSources(false)
+    setNewCodeName(false)
     setNewGroupId(null)
     setAddError(null); setAddedNames([]); setShowAdd(true)
   }
@@ -247,6 +251,7 @@ export function LabelsScreen({ initialSelectedId, active }: { initialSelectedId?
           projectId, name: newName.trim(), nameEn: newNameEn.trim(),
           synonyms: newSynonyms, description: newDesc,
           recordSources: newRecordSources,
+          codeName: newCodeName,
           groupId: newGroupId,
           // 選んだグループの末尾に置く
           order: nextOrder(labels.filter((l) => groupKeyOf(l) === (newGroupId ?? UNGROUPED))),
@@ -280,7 +285,8 @@ export function LabelsScreen({ initialSelectedId, active }: { initialSelectedId?
       editNameEn !== (selected.nameEn ?? "") ||
       editDesc !== (selected.description ?? "") ||
       editSynonyms.join("\n") !== (selected.synonyms ?? []).join("\n") ||
-      editRecordSources !== !!selected.recordSources)
+      editRecordSources !== !!selected.recordSources ||
+      editCodeName !== !!selected.codeName)
   const groupDirty = !!selected && (editGroupId ?? null) !== (selected.groupId ?? null)
   const dirty = basicDirty || groupDirty || propsDirty
 
@@ -296,6 +302,7 @@ export function LabelsScreen({ initialSelectedId, active }: { initialSelectedId?
             name: editName.trim(), nameEn: editNameEn.trim(),
             synonyms: editSynonyms, description: editDesc,
             recordSources: editRecordSources,
+            codeName: editCodeName,
           }),
         })
         if (!res.ok) {
@@ -600,6 +607,16 @@ export function LabelsScreen({ initialSelectedId, active }: { initialSelectedId?
                     </p>
                   </div>
                   <div className="space-y-1.5">
+                    <label className="flex cursor-pointer items-center gap-2 text-sm font-medium text-foreground">
+                      <input type="checkbox" checked={editCodeName} onChange={(e) => setEditCodeName(e.target.checked)} />
+                      ノード名は半角の英数字・記号だけ
+                    </label>
+                    <p className="text-xs text-muted-foreground">
+                      オンにすると、このラベルのノードは、どの方法で登録・名前を変えるときも、名前の全角を半角に直し、空白を除いてから保存します。
+                      それでも半角の英数字・記号以外の文字が残る名前は登録しません。品目番号・管理表番号のように、番号を名前にするラベルに使います。
+                    </p>
+                  </div>
+                  <div className="space-y-1.5">
                     <FieldLabel className="text-sm font-medium">ラベルグループ</FieldLabel>
                     <Select
                       value={editGroupId ?? "__none__"}
@@ -707,6 +724,16 @@ export function LabelsScreen({ initialSelectedId, active }: { initialSelectedId?
               <p className="text-xs text-muted-foreground">
                 オンにすると、このラベルのノードに、LLM 抽出で登録したときや、そのノードを端にしたリレーションシップを登録したときの文書名を、出典として自動で足します。
                 設計制約・設計判断・品質特性・故障モードなど、どの文書に書かれていたかを残したいものに使います。図面番号のように多くの文書に出てくるものはオフのままにしてください。
+              </p>
+            </div>
+            <div className="space-y-1.5">
+              <label className="flex cursor-pointer items-center gap-2 text-sm font-medium text-foreground">
+                <input type="checkbox" checked={newCodeName} onChange={(e) => setNewCodeName(e.target.checked)} />
+                ノード名は半角の英数字・記号だけ
+              </label>
+              <p className="text-xs text-muted-foreground">
+                オンにすると、このラベルのノードは、どの方法で登録・名前を変えるときも、名前の全角を半角に直し、空白を除いてから保存します。
+                それでも半角の英数字・記号以外の文字が残る名前は登録しません。品目番号・管理表番号のように、番号を名前にするラベルに使います。
               </p>
             </div>
             {addError && <p className="text-xs text-destructive">{addError}</p>}

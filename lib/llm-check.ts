@@ -9,7 +9,8 @@
 // 【既存データは変えない】ここで行うのは候補を作るところまで。登録・名寄せは人がアクションを
 // 選んで実行したときに、各画面と同じ API を通して行う。
 
-import { normalizeName } from "@/lib/normalize"
+import { normalizeName, toHalfWidthCode } from "@/lib/normalize"
+import { appendJoined, applyNodeNameRule, hasCodeNameLabel } from "@/lib/node-name-rule"
 import { CHOICE_TYPE, matchOption } from "@/lib/property-options"
 import { callStructured } from "@/lib/llm-client"
 import { isRangeOperator, isSetOperator } from "@/lib/relation-conditions"
@@ -503,17 +504,34 @@ export function checkGraph(raws: GraphRaw[], ctx: GraphContext, implied: Map<str
   let droppedNodeProps = 0
   // 既存ノード id → そのノードへのプロパティ設定の提案（同じノードは1つにまとめる）
   const proposalByNode = new Map<string, NodeCandidate>()
+  // ノード名の制約に合わず外したノードの名前（リレーションシップの端に書かれていたら、そのリレーションシップも外す）
+  const rejectedNodeNames = new Map<string, string>()
+  // ノード名の制約が入ったラベルのノード候補。番号はハイフンなどの記号の違いも別の番号なので、直した名前の完全一致で引く
+  const codeCandByName = new Map<string, NodeCandidate>()
+  let codeNameRejected = 0
   for (const raw of raws) for (const n of raw.nodes ?? []) {
-    const name = n.name.trim()
-    const key = normalizeName(name)
-    if (!key) continue
+    const writtenName = n.name.trim()
+    if (!normalizeName(writtenName)) continue
     const labelIds = [...new Set((n.labels ?? []).map((t) => labelByTerm(labels, t)).filter((l): l is Label => !!l && !l.system).map((l) => l.id))]
     // カテゴリノードには予約ラベル「カテゴリ」を付ける（LLM には名前で書かせず、isCategory で受け取る）
     if (n.isCategory) {
       if (categoryLabel) labelIds.push(categoryLabel.id)
       else noCategoryLabel++
     }
-    const sameName = liveNodeByName(nodes, name)
+    // ノード名の制約（ラベルの「ノード名は半角の英数字・記号だけ」）：全角を半角に直し空白を除いてから候補にする。合わなければ外す
+    const rule = applyNodeNameRule(writtenName, labelIds, labels)
+    if (!rule.ok) {
+      codeNameRejected++
+      rejected.add("ノード", writtenName, rule.error)
+      for (const k of [writtenName, n.sourceText ?? ""]) if (k.trim()) rejectedNodeNames.set(normalizeName(k), writtenName)
+      continue
+    }
+    const name = rule.name
+    const isCode = hasCodeNameLabel(labelIds, labels)
+    const key = isCode ? `code:${name}` : normalizeName(name)
+    const sameName = isCode
+      ? nodes.filter((x) => x.status !== "merged" && x.name === name)
+      : liveNodeByName(nodes, name)
     const setKey = `${key}|${[...labelIds].sort().join(",")}`
     const keys = nodeKeysOf(labelIds)
     const props: Record<string, string> = {}
@@ -529,18 +547,32 @@ export function checkGraph(raws: GraphRaw[], ctx: GraphContext, implied: Map<str
     // 書かれていれば、その既存ノードにプロパティを設定する提案にする（設定するかは人が決める）
     const existing = sameName.find((x) => sameSet(x.labelIds ?? [], labelIds))
     if (existing) {
+      // ノード名の制約が入ったラベルのノードは、選択型でないプロパティを上書きせず「／」でつないで足す。もう入っている書き方は足さない
+      const appendKeys = isCode ? Object.keys(props).filter((k) => !choiceDefs.some((d) => d.name === k)) : []
       const proposal = propertyChanges(props, existing.properties)
+      for (const k of appendKeys) {
+        if (appendJoined(existing.properties?.[k], props[k]) === (existing.properties?.[k] ?? "")) delete proposal[k]
+      }
       if (Object.keys(proposal).length === 0) {
         rejected.add("ノード", name, "同じ名前・同じラベルの既存ノードがある")
         continue
       }
       const dupProposal = proposalByNode.get(existing.id)
-      if (dupProposal) { dupProposal.properties = { ...proposal, ...dupProposal.properties }; continue }
+      if (dupProposal) {
+        for (const [k, v] of Object.entries(proposal)) {
+          dupProposal.properties[k] = (dupProposal.appendKeys ?? []).includes(k)
+            ? appendJoined(dupProposal.properties[k], v)
+            : dupProposal.properties[k] ?? v
+        }
+        continue
+      }
+      const keysToAppend = appendKeys.filter((k) => k in proposal)
       const cand: NodeCandidate = {
         id: newId(), status: "pending", name: existing.name, sourceText: n.sourceText ?? "", labelIds: existing.labelIds ?? [],
         properties: proposal,
         currentProperties: { ...(existing.properties ?? {}) },
         existingNodeId: existing.id,
+        ...(keysToAppend.length ? { appendKeys: keysToAppend } : {}),
         evidence: n.evidence ?? "",
         similarNodeId: null, similarReason: "",
       }
@@ -549,7 +581,15 @@ export function checkGraph(raws: GraphRaw[], ctx: GraphContext, implied: Map<str
       continue
     }
     const dup = byKey.get(setKey)
-    if (dup) { dup.properties = { ...props, ...dup.properties }; continue }
+    if (dup) {
+      // 同じ番号で別の書き方（品目名違いなど）が出てきたら「／」でつないで併記する。選択型と、制約のないラベルは先に出たほうの値
+      for (const [k, v] of Object.entries(props)) {
+        dup.properties[k] = isCode && !choiceDefs.some((d) => d.name === k)
+          ? appendJoined(dup.properties[k], v)
+          : dup.properties[k] ?? v
+      }
+      continue
+    }
     const aiSimilar = n.similarExistingNode ? liveNodeByName(nodes, n.similarExistingNode)[0] : undefined
     const similar = sameName[0] ?? aiSimilar
     const suggestedLabelIds = missingLabels(labelIds, implied)
@@ -563,22 +603,33 @@ export function checkGraph(raws: GraphRaw[], ctx: GraphContext, implied: Map<str
       similarReason: sameName[0] ? "同じ名前で別のラベル" : aiSimilar ? (n.similarReason || "AIの判断：同じものの可能性") : "",
     }
     byKey.set(setKey, cand)
-    if (!byName.has(key)) byName.set(key, cand)
-    // リレーションシップの端に、文書中の表記のまま書かれることもあるので、その表記でも引けるようにする
-    const srcKey = normalizeName(n.sourceText ?? "")
-    if (srcKey && !byName.has(srcKey)) byName.set(srcKey, cand)
+    if (isCode) {
+      if (!codeCandByName.has(name)) codeCandByName.set(name, cand)
+    } else {
+      if (!byName.has(key)) byName.set(key, cand)
+      // リレーションシップの端に、文書中の表記のまま書かれることもあるので、その表記でも引けるようにする
+      const srcKey = normalizeName(n.sourceText ?? "")
+      if (srcKey && !byName.has(srcKey)) byName.set(srcKey, cand)
+    }
     nodeCands.push(cand)
   }
-  if (rejected.count("ノード")) notes.push(`既存ノードと同じ名前・同じラベルだった ${rejected.count("ノード")} 件はノード候補から外しました。`)
+  if (codeNameRejected) notes.push(`ノード名が、ラベルで決めた「半角の英数字・記号だけ」に合わなかった ${codeNameRejected} 件は、ノード候補から外しました（全角は半角に直し、空白は除いたうえで判定しています）。`)
+  if (rejected.count("ノード") - codeNameRejected) notes.push(`既存ノードと同じ名前・同じラベルだった ${rejected.count("ノード") - codeNameRejected} 件はノード候補から外しました。`)
   if (proposalByNode.size) notes.push(`既存ノード ${proposalByNode.size} 件について、文書に書かれたプロパティの値を設定する提案を出しました。ノードのタブで確認してください。`)
   if (suggested) notes.push(`既存ノードの実績から見て、付いているはずのラベルが足りないノード候補が ${suggested} 件あります。ノードのタブで確認してください。`)
   if (noCategoryLabel) notes.push(`予約ラベル「${CATEGORY_LABEL_NAME}」がプロジェクトにないため、カテゴリノード ${noCategoryLabel} 件に「${CATEGORY_LABEL_NAME}」を付けられませんでした。`)
   if (droppedNodeProps) notes.push(`付けたラベルのプロパティにない値と、選択型の選択肢に当たらない値 ${droppedNodeProps} 件は、ノード候補に入れませんでした。`)
 
   // 名前 → 既存ノードかノード候補
+  // ノード名の制約が入ったラベルのノードは、端の名前を同じように直して、完全一致で引く
+  const isCodeNode = (x: GraphNode) => hasCodeNameLabel(x.labelIds, labels)
   const refOf = (name: string): NodeRef | null => {
-    const existing = liveNodeByName(nodes, name)[0]
+    const code = toHalfWidthCode(name)
+    const existing = liveNodeByName(nodes, name).find((x) => !isCodeNode(x) || x.name === code) ??
+      nodes.find((x) => x.status !== "merged" && isCodeNode(x) && x.name === code)
     if (existing) return { kind: "node", id: existing.id }
+    const codeCand = codeCandByName.get(code)
+    if (codeCand) return { kind: "candidate", id: codeCand.id }
     const cand = byName.get(normalizeName(name))
     return cand ? { kind: "candidate", id: cand.id } : null
   }
@@ -600,12 +651,20 @@ export function checkGraph(raws: GraphRaw[], ctx: GraphContext, implied: Map<str
   let alreadyRels = 0
   let droppedRelProps = 0
   let droppedConditions = 0
+  let codeNameEnds = 0
   for (const raw of raws) for (const r of raw.relationships ?? []) {
     const type = typeByName(relTypes, r.relationshipType)
     const start = refOf(r.startNode)
     const end = refOf(r.endNode)
     // 一覧で読めるよう、タイプは登録済みの日本語の名前で出す（引き当てられなかったときだけ LLM が書いたまま）
     const summary = `${r.startNode} →${type?.name ?? r.relationshipType}→ ${r.endNode}`
+    // 端のノードが、ノード名の制約に合わず外したものなら、このリレーションシップも外す
+    const rejectedEnd = [!start && rejectedNodeNames.get(normalizeName(r.startNode)), !end && rejectedNodeNames.get(normalizeName(r.endNode))].filter(Boolean)
+    if (rejectedEnd.length > 0) {
+      codeNameEnds++
+      rejected.add("リレーションシップ", summary, `端のノード「${rejectedEnd.join("」「")}」を、ノード名の制約（半角の英数字・記号だけ）に合わないため外した`)
+      continue
+    }
     if (!type || !start || !end) {
       unresolved++
       const missing = [!start && `始点「${r.startNode}」`, !end && `終点「${r.endNode}」`].filter(Boolean).join("と")
@@ -661,6 +720,7 @@ export function checkGraph(raws: GraphRaw[], ctx: GraphContext, implied: Map<str
       ...(sets.length ? { conditionSets: sets } : {}),
     })
   }
+  if (codeNameEnds) notes.push(`端のノードをノード名の制約に合わないため外した、リレーションシップ候補 ${codeNameEnds} 件も外しました。`)
   if (alreadyRels) notes.push(`既存と同じリレーションシップ ${alreadyRels} 件は候補から外しました。`)
   if (relProposals) notes.push(`既存のリレーションシップ ${relProposals} 件について、文書に書かれたプロパティの値を設定する提案を出しました。リレーションシップのタブで確認してください。`)
   if (unresolved) notes.push(`始点・終点のノードかタイプがスキーマ・候補に見つからなかった ${unresolved} 件は候補から外しました。`)

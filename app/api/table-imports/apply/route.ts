@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server"
 import { getContainer } from "@/lib/cosmos"
 import { getPrincipalName } from "@/lib/auth"
 import { checkProjectAccess } from "@/lib/project-access"
-import { normalizeName } from "@/lib/normalize"
+import { isHalfWidthCode, normalizeName, toHalfWidthCode } from "@/lib/normalize"
 import { retryThrottled, runWithConcurrency } from "@/lib/concurrency"
 import {
   CONTAINERS,
@@ -148,6 +148,8 @@ export async function POST(request: NextRequest) {
         // 記録が残っていても、ノードが消されていれば登録済みとはみなさない
         records: records.filter((r) => headerIds.has(r.nodeId)),
         details: details.map((n) => ({ id: n.id, name: n.name, properties: n.properties ?? {} })),
+        // 始点・終点のラベルの、ノード名の制約（半角の英数字・記号だけ）。画面はこれに従って名前を直して見せる
+        codeName: { header: !!schema.headerLabel?.codeName, detail: !!schema.detailLabel?.codeName },
       })
     }
 
@@ -182,6 +184,12 @@ export async function POST(request: NextRequest) {
 
     if (action === "headers") {
       const items: (PlannedHeader & { reuseNodeId?: string })[] = Array.isArray(body.items) ? body.items : []
+      // 始点のラベルにノード名の制約が入っていれば、名前の全角を半角に直し空白を除く。それでも合わなければ登録しない
+      if (headerLabel.codeName) {
+        for (const h of items) h.baseName = toHalfWidthCode(h.baseName)
+        const badHeader = items.find((h) => !isHalfWidthCode(h.baseName ?? ""))
+        if (badHeader) return NextResponse.json({ error: `ラベル「${headerLabel.name}」のノード名は半角の英数字・記号だけです。「${badHeader.baseName}」は登録できません` }, { status: 400 })
+      }
       const [nodeC, recC] = await Promise.all([getContainer(CONTAINERS.nodes), getContainer(TABLE_IMPORT_RECORD_CONTAINER)])
       const existing = await labelNodes(projectId, headerLabel.id)
       const existingIds = new Set(existing.map((n) => n.id))
@@ -211,7 +219,7 @@ export async function POST(request: NextRequest) {
           results.push({ recordKey: h.recordKey, nodeId: h.reuseNodeId, name: "", created: false, reused: true })
           continue
         }
-        const name = headerNodeName(h.baseName, h.suffixValue, (n) => taken.has(n))
+        const name = headerNodeName(h.baseName, h.suffixValue, (n) => taken.has(n), !!headerLabel.codeName)
         const node = newNode(projectId, name, headerLabel.id, h.properties ?? {}, actor, addSourceDocName([], h.file))
         await retryThrottled(() => nodeC.items.create(node))
         taken.add(name)
@@ -225,8 +233,15 @@ export async function POST(request: NextRequest) {
 
     if (action === "details") {
       const items: Pick<PlannedDetail, "name" | "variants" | "expanded">[] = Array.isArray(body.items) ? body.items : []
+      // 終点のラベルにノード名の制約が入っていれば、名前の全角を半角に直し空白を除く。それでも合わなければ登録しない
+      if (detailLabel.codeName) {
+        for (const d of items) d.name = toHalfWidthCode(d.name)
+        const badDetail = items.find((d) => !isHalfWidthCode(d.name ?? ""))
+        if (badDetail) return NextResponse.json({ error: `ラベル「${detailLabel.name}」のノード名は半角の英数字・記号だけです。「${badDetail.name}」は登録できません` }, { status: 400 })
+      }
       const nodeC = await getContainer(CONTAINERS.nodes)
-      const names = items.map((d) => d.name)
+      // 既にある終点ノードとは名前の一致で突き合わせる。一致したら、そのノードに部品名を「／」で追記する
+      const names = [...new Set(items.map((d) => d.name))]
       const { resources: found } = await nodeC.items
         .query<GraphNode>({
           query:
@@ -237,8 +252,10 @@ export async function POST(request: NextRequest) {
       const byName = new Map(found.filter((n) => n.status !== "merged").map((n) => [n.name, n]))
       const results: { name: string; nodeId: string; status: "created" | "updated" | "unchanged" }[] = []
       const now = new Date().toISOString()
+      // 同じ品目番号が重ねて送られてきても、1 回だけ登録する
+      const unique = [...new Map(items.map((d) => [d.name, d])).values()]
       await runWithConcurrency(
-        items.map((d) => async () => {
+        unique.map((d) => async () => {
           const node = byName.get(d.name)
           if (node) {
             const props = detailProperties(d, setting.detail, node.properties)

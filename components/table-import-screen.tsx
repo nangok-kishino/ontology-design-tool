@@ -20,6 +20,7 @@ import {
   TRUE_VALUE,
   at,
   buildPlan,
+  type CodeNameRules,
   detailProperties,
   headerNodeName,
   readTables,
@@ -51,6 +52,8 @@ type CheckResult = {
   headerNodes: { id: string; name: string }[]
   records: { recordKey: string; nodeId: string }[]
   details: { id: string; name: string; properties: Record<string, string> }[]
+  // 始点・終点のラベルの、ノード名の制約（半角の英数字・記号だけ）
+  codeName: CodeNameRules
 }
 
 // new：新しく作る／registered：前の取り込みで作った（飛ばす）／reuse：新しく作らず、同じ名前の今あるノードにつなぐ
@@ -65,7 +68,7 @@ function resolveHeaders(plan: ImportPlan, check: CheckResult, reuse: Set<string>
     if (recorded.has(h.recordKey)) return { ...h, status: "registered", name: h.baseName }
     const existingId = byName.get(h.baseName)
     if (existingId && reuse.has(h.recordKey)) return { ...h, status: "reuse", name: h.baseName, reuseNodeId: existingId }
-    const name = headerNodeName(h.baseName, h.suffixValue, (n) => taken.has(n))
+    const name = headerNodeName(h.baseName, h.suffixValue, (n) => taken.has(n), check.codeName.header)
     taken.add(name)
     return { ...h, status: "new", name }
   })
@@ -247,15 +250,15 @@ export function TableImportScreen({ active }: { active?: boolean }) {
   // 行の重複（シートの重複で外すシートを除いて見つける）
   const rowDups = useMemo(() => {
     if (!tables || chosenModels.length === 0) return []
-    return findRowDuplicates(buildPlan(soPartsSetting(chosenModels, { sheets: exSheets }), tables), sheetDups)
-  }, [tables, chosenModels, exSheets, sheetDups])
+    return findRowDuplicates(buildPlan(soPartsSetting(chosenModels, { sheets: exSheets }), tables, check?.codeName), sheetDups)
+  }, [tables, chosenModels, exSheets, sheetDups, check])
   const undecided = sheetDups.filter((g) => !sheetChoice[g.id]).length + rowDups.filter((g) => !rowChoice[g.id]).length
 
   // 抽出結果：重複で残すものを選ぶと、その場で作り直す
   const preview: Preview | null = useMemo(() => {
     if (!check || !tables || undecided > 0) return null
     const s = soPartsSetting(chosenModels, { sheets: exSheets, headerKeys: excludedHeaderKeys(rowDups, rowChoice) })
-    const plan = buildPlan(s, tables)
+    const plan = buildPlan(s, tables, check.codeName)
     const headers = resolveHeaders(plan, check, reuse)
     const existing = new Map(check.details.map((d) => [d.name, d]))
     const details: DetailRow[] = plan.details.map((d) => {
@@ -858,7 +861,12 @@ function PreviewView({
                       <input type="checkbox" disabled={noLink} checked={on} onChange={(e) => onToggleDetail(d.name, e.target.checked)} />
                     </td>
                     <td className={cn(td, reg, "whitespace-nowrap")}>{draft.detail.labelName}</td>
-                    <td className={cn(td, reg, "whitespace-nowrap font-medium")}>{d.name}</td>
+                    <td className={cn(td, reg, "whitespace-nowrap")}>
+                      <div className="font-medium">{d.name}</div>
+                      {d.writtenAs.some((w) => w !== d.name) && (
+                        <div className="text-xs text-muted-foreground">ファイル上の品目番号：{d.writtenAs.join(" ／ ")}</div>
+                      )}
+                    </td>
                     {detailProps.map((p) => (
                       <td key={p} className={cn(td, reg, propCell(p), d.status === "unchanged" && "text-muted-foreground")}>
                         {p === expansionProp ? (d.properties[p] === TRUE_VALUE ? "はい" : "いいえ") : d.properties[p] ?? ""}
@@ -970,9 +978,11 @@ function PreviewView({
               )}
             </div>
             <div>
-              <div className="mb-1 font-medium">品番の名前で、記号や空白を除くと同じになるもの（別のノードとして登録します）</div>
-              {plan.nearDuplicates.length === 0 ? <div className="text-muted-foreground">ありません</div>
-                : plan.nearDuplicates.map((names) => <div key={names.join("|")}>{names.join(" ／ ")}</div>)}
+              <div className="mb-1 font-medium">全角を半角に直した・空白を除いた品目番号</div>
+              {plan.correctedNames.length === 0 ? <div className="text-muted-foreground">ありません</div>
+                : plan.correctedNames.map((m) => (
+                  <div key={m.name}>{m.name}<span className="text-muted-foreground">（ファイル上の品目番号：{m.writtenAs.join(" ／ ")}）</span></div>
+                ))}
             </div>
           </div>
         )}

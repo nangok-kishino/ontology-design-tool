@@ -69,6 +69,7 @@ export async function POST(request: NextRequest) {
       synonyms,
       description: body.description ?? "",
       recordSources: body.recordSources === true,
+      codeName: body.codeName === true,
       groupId: body.groupId ?? null,
       order: body.order,
       createdBy: actor,

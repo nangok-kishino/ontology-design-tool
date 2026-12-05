@@ -12,7 +12,7 @@
 //   終点ノードの行   … 同じ「まとまりの列」（例：管理表番号）の値を持つ、始点ノードの行より後の行。終点ノード（例：品番）になる
 //   始点ノードから終点ノードへ、リレーションシップを1本ずつつなぐ。出典はファイル名（拡張子を含む）
 
-import { normalizeName, trimName } from "./normalize"
+import { isHalfWidthCode, toHalfWidthCode, trimName } from "./normalize"
 import type { XlsxSheet } from "./xlsx-read"
 
 // ─────────────────────────────────────────────
@@ -376,7 +376,11 @@ export type PlannedHeader = {
 }
 
 export type PlannedDetail = {
+  // 登録するノード名。終点のラベルにノード名の制約（Label.codeName）が入っているときは、
+  // 全角を半角に直し、空白を除いたもの（toHalfWidthCode）。直した結果が同じになる行は、同じノードとして扱う
   name: string
+  // ファイルに書かれていた品目番号（出てきた順）
+  writtenAs: string[]
   // プロパティごとの書き方の並び（出てきた順）
   variants: Record<string, string[]>
   // 展開ありの印（どこかで「はい」なら「はい」）
@@ -411,8 +415,8 @@ export type ImportPlan = {
   excludedSheets: SheetRef[]
   excludedRowCount: number
   sheetsWithoutHeader: SheetRef[]
-  // 終点ノードの名前で、正規化すると同じになる別の書き方（同じものとはみなさない。確かめるための一覧）
-  nearDuplicates: string[][]
+  // ノード名の制約で、全角を半角に直した・空白を除いた終点ノードの名前（登録する名前と、ファイルに書かれていた名前）
+  correctedNames: { name: string; writtenAs: string[] }[]
   stats: { rows: number; targetRows: number }
 }
 
@@ -428,7 +432,11 @@ function rowSummary(r: TableRow, columns: string[]): string {
 
 const sameSheet = (a: SheetRef, file: string, sheet: string) => (!a.file || a.file === file) && a.sheet === sheet
 
-export function buildPlan(setting: TableImportSettingBody, tables: ReadTables): ImportPlan {
+// 始点・終点のラベルに、ノード名の制約（ラベルの「ノード名は半角の英数字・記号だけ」＝ Label.codeName）が入っているか
+export type CodeNameRules = { header: boolean; detail: boolean }
+export const NO_CODE_NAME_RULES: CodeNameRules = { header: false, detail: false }
+
+export function buildPlan(setting: TableImportSettingBody, tables: ReadTables, rules: CodeNameRules = NO_CODE_NAME_RULES): ImportPlan {
   const maps = new Map(setting.valueMaps.map((m) => [m.id, new Map(m.entries.map((e) => [e.from, e.to]))]))
   const { header: H, detail: D } = setting
   const groupCol = H.nameColumn
@@ -447,21 +455,29 @@ export function buildPlan(setting: TableImportSettingBody, tables: ReadTables): 
   const noneOf = (r: TableRow) => D.requiredColumns.every((c) => !r.values[c])
   const isExpansionRow = (r: TableRow | undefined) => !!r && !!D.expansion && noneOf(r) && !!r.values[D.expansion.column]
 
+  // 終点のラベルにノード名の制約が入っていれば、終点ノードの名前（品目番号）の全角を半角に直し、空白を除く。
+  // それでも半角以外の文字が残る行は登録しない。直した結果が同じ名前になる行は同じノードとして扱い、部品名は「／」でつないで併記する
   const addDetail = (r: TableRow, headerKey: string, expanded: boolean) => {
-    const name = trimName(r.values[D.nameColumn] ?? "")
-    let d = details.get(name)
-    if (!d) {
-      d = { name, variants: {}, expanded: false, occurrences: 0, firstAt: at(r) }
-      details.set(name, d)
+    const written = trimName(r.values[D.nameColumn] ?? "")
+    const code = rules.detail ? toHalfWidthCode(written) : written
+    if (rules.detail && !isHalfWidthCode(code)) {
+      skip(r, `「${D.nameColumn}」に半角の英数字・記号以外の文字がある（ラベル「${D.labelName}」のノード名は半角の英数字・記号だけ）`)
+      return
     }
+    let d = details.get(code)
+    if (!d) {
+      d = { name: code, writtenAs: [], variants: {}, expanded: false, occurrences: 0, firstAt: at(r) }
+      details.set(code, d)
+    }
+    if (!d.writtenAs.includes(written)) d.writtenAs.push(written)
     d.occurrences++
     if (expanded) d.expanded = true
     for (const p of D.properties) {
       const v = propertyValue(r, p, maps)
       if (v) d.variants[p.property] = appendVariants(d.variants[p.property] ?? [], [v])
     }
-    const key = `${headerKey}\u0001${name}`
-    if (!links.has(key)) links.set(key, { headerKey, detailName: name, sourceDocName: r.file, at: at(r) })
+    const key = `${headerKey}\u0001${code}`
+    if (!links.has(key)) links.set(key, { headerKey, detailName: code, sourceDocName: r.file, at: at(r) })
   }
 
   // タブごとに、上から順に読む
@@ -486,7 +502,11 @@ export function buildPlan(setting: TableImportSettingBody, tables: ReadTables): 
     for (let i = 0; i < rows.length; i++) {
       const r = rows[i]
       if (ranges.some((x) => r.rowNumber >= x.from && r.rowNumber <= x.to)) { excludedRowCount++; continue }
-      const g = trimName(r.values[groupCol] ?? "")
+      // まとまりの値（管理表番号）は始点ノードの名前になる。始点のラベルにノード名の制約が入っていれば、全角を半角に直し、空白を除く。
+      // それでも半角以外の文字が残る行は登録しない。
+      // 記録の鍵には、これまでの取り込みと突き合わせられるよう、ファイルに書かれていた値（rawG）を使う
+      const rawG = trimName(r.values[groupCol] ?? "")
+      const g = rules.header ? toHalfWidthCode(rawG) : rawG
       if (setting.target) {
         const prefix = g.slice(0, setting.target.prefixLength)
         if (!g || !maps.get(setting.target.valueMapId)?.has(prefix)) {
@@ -501,6 +521,10 @@ export function buildPlan(setting: TableImportSettingBody, tables: ReadTables): 
         continue
       }
       targetRows++
+      if (rules.header && !isHalfWidthCode(g)) {
+        skip(r, `「${groupCol}」に半角の英数字・記号以外の文字がある（ラベル「${H.labelName}」のノード名は半角の英数字・記号だけ）`)
+        continue
+      }
       const open = current.get(g)
       const marker = r.values[H.markerColumn]
       const detailName = r.values[D.nameColumn]
@@ -511,7 +535,7 @@ export function buildPlan(setting: TableImportSettingBody, tables: ReadTables): 
       const continuing = !!open && open.lastIndex === i - 1 && open.row.values[H.markerColumn] === marker
       if (marker && (!detailName || !open) && !continuing) {
         const suffixValue = r.values[H.suffixColumn] ?? ""
-        const base = [file, sheet, g, marker, suffixValue].join("\u0000")
+        const base = [file, sheet, rawG, marker, suffixValue].join("\u0000")
         const n = (seenKeys.get(base) ?? 0) + 1
         seenKeys.set(base, n)
         const properties: Record<string, string> = {}
@@ -566,11 +590,6 @@ export function buildPlan(setting: TableImportSettingBody, tables: ReadTables): 
   }
 
   const plannedDetails = [...details.values()]
-  const byNorm = new Map<string, string[]>()
-  for (const d of plannedDetails) {
-    const k = normalizeName(d.name)
-    byNorm.set(k, [...(byNorm.get(k) ?? []), d.name])
-  }
 
   return {
     headers,
@@ -581,7 +600,9 @@ export function buildPlan(setting: TableImportSettingBody, tables: ReadTables): 
     excludedSheets,
     excludedRowCount,
     sheetsWithoutHeader: tables.sheetsWithoutHeader,
-    nearDuplicates: [...byNorm.values()].filter((names) => names.length > 1),
+    correctedNames: plannedDetails
+      .filter((d) => d.writtenAs.some((w) => w !== d.name))
+      .map((d) => ({ name: d.name, writtenAs: d.writtenAs })),
     stats: { rows: tables.rows.length, targetRows },
   }
 }
@@ -590,10 +611,12 @@ export function buildPlan(setting: TableImportSettingBody, tables: ReadTables): 
 // 既に登録されているものと突き合わせる（名前の決定）
 //   始点ノード：同じ名前のノードが既にあれば「名前(添える値)」、それも埋まっていれば「_01」「_02」…を付ける。
 //   先に登録したノードの名前は変えない。
+//   始点のラベルにノード名の制約が入っていれば、添える値も全角を半角に直し空白を除く。それでも半角以外の文字が残るときは、値を添えずに番号を付ける。
 // ─────────────────────────────────────────────
-export function headerNodeName(baseName: string, suffixValue: string, taken: (name: string) => boolean): string {
+export function headerNodeName(baseName: string, suffixValue: string, taken: (name: string) => boolean, codeName = false): string {
   if (!taken(baseName)) return baseName
-  const withSuffix = suffixValue ? `${baseName}(${suffixValue})` : baseName
+  const suffix = codeName ? toHalfWidthCode(suffixValue) : suffixValue
+  const withSuffix = suffix && (!codeName || isHalfWidthCode(suffix)) ? `${baseName}(${suffix})` : baseName
   if (withSuffix !== baseName && !taken(withSuffix)) return withSuffix
   for (let i = 1; ; i++) {
     const n = `${withSuffix}_${String(i).padStart(2, "0")}`
