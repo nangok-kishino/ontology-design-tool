@@ -32,6 +32,7 @@ import { recordsSources } from "@/lib/node-sources"
 import { SynonymInput } from "@/components/synonym-input"
 import { BulkEditDialog } from "@/components/bulk-edit-dialog"
 import { NodeNameCheckDialog } from "@/components/node-name-check-dialog"
+import { impliedLabels, missingLabels } from "@/lib/label-implied"
 import { LabelChip, LabelChips } from "@/components/label-chip"
 import {
   ArrowDown, ArrowUp, ArrowUpDown, CheckCircle2, FileText, Loader2, Lock, Merge, Plus, Search, Tags,
@@ -117,8 +118,16 @@ export function NodesScreen({ initialSelectedLabelId, active }: {
   const [unmergingId, setUnmergingId] = useState<string | null>(null)
 
   const selected = useMemo(() => nodes.find((n) => n.id === selectedId) ?? null, [nodes, selectedId])
-  const uncheckedCount = useMemo(() => nodes.filter((n) => !nameChecked(n)).length, [nodes])
   const labelById = useMemo(() => new Map(labels.map((l) => [l.id, l])), [labels])
+  // 名寄せの対象：品番・SO のような「ノード名は半角の英数字・記号だけ」のラベルのノードは名寄せを使わないので除く
+  const nameCheckTargets = useMemo(
+    () => nodes.filter((n) => !(n.labelIds ?? []).some((id) => labelById.get(id)?.codeName)),
+    [nodes, labelById],
+  )
+  const nameCheckTargetCount = nameCheckTargets.length
+  const uncheckedCount = useMemo(() => nameCheckTargets.filter((n) => !nameChecked(n)).length, [nameCheckTargets])
+  // ラベルの付け方の実績（上位ラベルの付け忘れを知らせる。自動では付けない）
+  const implied = useMemo(() => impliedLabels(nodes, labels), [nodes, labels])
   const labelName = useCallback((id: string) => labelById.get(id)?.name ?? "（削除済み）", [labelById])
   // ラベルはラベル管理と同じ並び（ラベルグループの順、その中は手で並べた順）
   const { ordered: sortedLabels, grouped: labelGroups } = useListOrder(labels, projectId, "class", active)
@@ -436,6 +445,7 @@ export function NodesScreen({ initialSelectedLabelId, active }: {
 
   // ─── 確認（承認） ───
   const targets = useMemo(() => nodes.filter((n) => checkedIds.has(n.id)), [nodes, checkedIds])
+  const bulkDeleteConfirmedCount = targets.filter((n) => deriveGraphConfirmation(n.confirmations).confirmed).length
   const canBulkConfirm = targets.some((n) => !deriveGraphConfirmation(n.confirmations).confirmed)
   const canBulkUnconfirm = targets.some((n) => deriveGraphConfirmation(n.confirmations).confirmed)
 
@@ -475,6 +485,20 @@ export function NodesScreen({ initialSelectedLabelId, active }: {
     }
   }
 
+  // 名寄せのボタン：目立たせず一覧の見出しの横に置く。名寄せできるノードが2件ないときは押せない
+  const nameCheckButton = (
+    <Button size="sm" variant="ghost" className="h-8 gap-1.5 text-xs text-muted-foreground"
+      onClick={() => setShowNameCheck(true)} disabled={nameCheckTargetCount < 2}>
+      <Merge className="h-3.5 w-3.5" />
+      名寄せ
+      {uncheckedCount > 0 && (
+        <Badge variant="secondary" className="ml-0.5 h-5 px-1.5 font-normal">
+          未{uncheckedCount}
+        </Badge>
+      )}
+    </Button>
+  )
+
   // ラベルのチップ（詳細・追加ダイアログで共用）
   const renderLabelPicker = (
     value: string[],
@@ -494,6 +518,17 @@ export function NodesScreen({ initialSelectedLabelId, active }: {
           />
         ))}
       </div>
+      {missingLabels(value, implied).length > 0 && (
+        <div className="flex flex-wrap items-center gap-2 rounded-md border border-amber-300/60 bg-amber-50 px-2.5 py-1.5 text-xs text-amber-900 dark:border-amber-800/60 dark:bg-amber-950/30 dark:text-amber-200">
+          <span>
+            既存ノードの実績では {missingLabels(value, implied).map((id) => `「${labelName(id)}」`).join("")} も付いています。
+          </span>
+          <Button type="button" size="sm" variant="outline" className="h-6 px-2 text-xs"
+            onClick={() => onChange([...value, ...missingLabels(value, implied)])}>
+            付ける
+          </Button>
+        </div>
+      )}
       <Select value="" onValueChange={(v) => { if (v && !value.includes(v)) onChange([...value, v]) }}>
         <SelectTrigger className="h-8">
           <SelectValue>ラベルを追加</SelectValue>
@@ -513,16 +548,6 @@ export function NodesScreen({ initialSelectedLabelId, active }: {
         {!loading && currentProject && (
           <div className="flex items-center gap-3 text-xs text-muted-foreground">
             <span>ノード {nodes.length}</span>
-            <Button size="sm" variant="outline" className="h-8 gap-1.5 bg-transparent"
-              onClick={() => setShowNameCheck(true)}>
-              <Merge className="h-3.5 w-3.5" />
-              名寄せ
-              {uncheckedCount > 0 && (
-                <Badge variant="secondary" className="ml-0.5 h-5 px-1.5 font-normal">
-                  未{uncheckedCount}
-                </Badge>
-              )}
-            </Button>
           </div>
         )}
       </TopBar>
@@ -596,6 +621,9 @@ export function NodesScreen({ initialSelectedLabelId, active }: {
                 <Input value={query} onChange={(e) => setQuery(e.target.value)}
                   placeholder="ノード名で検索" className="h-8 pl-7" />
               </div>
+              {nameCheckTargetCount < 2 ? (
+                <Tooltip content="名寄せできるノードが2件以上ないため、押せません">{nameCheckButton}</Tooltip>
+              ) : nameCheckButton}
             </div>
             <Button size="sm" variant="outline" className="h-8 shrink-0 gap-1.5 bg-transparent"
               onClick={openAddDialog} disabled={!currentProject}>
@@ -745,9 +773,12 @@ export function NodesScreen({ initialSelectedLabelId, active }: {
                               </TableCell>
                             ))}
                             <TableCell className="align-top">
-                              <Badge variant={nameChecked(n) ? "secondary" : "outline"} className="font-normal">
-                                {nameChecked(n) ? "済" : "未"}
-                              </Badge>
+                              {/* 品番・SO など名寄せを使わないラベルのノードは、済／未を出さない */}
+                              {!(n.labelIds ?? []).some((id) => labelById.get(id)?.codeName) && (
+                                <Badge variant={nameChecked(n) ? "secondary" : "outline"} className="font-normal">
+                                  {nameChecked(n) ? "済" : "未"}
+                                </Badge>
+                              )}
                             </TableCell>
                           </DragRow>
                         )
@@ -771,7 +802,6 @@ export function NodesScreen({ initialSelectedLabelId, active }: {
                     <GraphConfirmationLine status={deriveGraphConfirmation(selected.confirmations)} />
                     <p>登録日 {formatDateTime(selected.registeredAt)}{selected.registeredBy ? `（${selected.registeredBy}）` : ""}</p>
                     <p>更新日 {formatDateTime(selected.updatedAt)}{selected.updatedBy ? `（${selected.updatedBy}）` : ""}</p>
-                    <p>名寄せチェック {nameChecked(selected) ? "済" : "未"}</p>
                   </div>
                   <div className="space-y-1.5">
                     <FieldLabel className="text-sm font-medium">
@@ -839,8 +869,8 @@ export function NodesScreen({ initialSelectedLabelId, active }: {
                     ))}
                   </div>
                   <p className="text-xs text-muted-foreground">
-                    名寄せで統合した別名です。解除すると未チェックのノードとして戻りますが、
-                    付け替えたリレーションシップは戻りません。
+                    名寄せで統合した別名です。解除すると未チェックのノードとして戻り、
+                    統合のときに代表へ付け替えたリレーションシップも元のノードへ戻ります。
                   </p>
                 </section>
               )}
@@ -910,6 +940,9 @@ export function NodesScreen({ initialSelectedLabelId, active }: {
           <p className="text-sm">
             「{selected?.name}」を削除します。この操作は取り消せません。
           </p>
+          {selected && deriveGraphConfirmation(selected.confirmations).confirmed && (
+            <p className="text-sm font-medium text-destructive">確認済みです。本当に削除しますか？</p>
+          )}
           <p className="text-xs text-muted-foreground">
             このノードが端になっているリレーションシップが残っている場合は削除できません。
           </p>
@@ -938,6 +971,11 @@ export function NodesScreen({ initialSelectedLabelId, active }: {
           <DialogHeader><DialogTitle>ノードをまとめて削除</DialogTitle></DialogHeader>
           <div className="space-y-2 text-sm">
             <p>{targets.length}件のノードを削除します。この操作は取り消せません。</p>
+            {bulkDeleteConfirmedCount > 0 && (
+              <p className="font-medium text-destructive">
+                確認済みのものが {bulkDeleteConfirmedCount} 件含まれています。本当に削除しますか？
+              </p>
+            )}
             <p className="max-h-32 overflow-y-auto text-xs text-muted-foreground">
               {targets.map((n) => n.name).join("、")}
             </p>

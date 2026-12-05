@@ -3,13 +3,14 @@ import { getContainer } from "@/lib/cosmos"
 import { getPrincipalName } from "@/lib/auth"
 import { checkProjectAccess } from "@/lib/project-access"
 import { appendEditEvent } from "@/lib/confirmation"
-import { normalizeName, trimName } from "@/lib/normalize"
+import { trimName, widthFoldName } from "@/lib/normalize"
 import { CONTAINERS, type GraphNode, type Relationship } from "@/lib/graph-types"
 import { syncNodeCopies } from "@/lib/relationship-copies"
 import { cleanSourceDocNames } from "@/lib/node-sources"
 import { backfillNodeSources } from "@/lib/node-sources-server"
 import { applyNodeNameRule } from "@/lib/node-name-rule"
 import { codeNameLabels } from "@/lib/node-name-rule-server"
+import { findSameName, sameLabelSet } from "@/lib/node-duplicate-server"
 
 const CONTAINER = CONTAINERS.nodes
 
@@ -61,11 +62,17 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
     const labelIds: string[] = Array.isArray(body.labelIds)
       ? [...new Set(body.labelIds.filter((v: unknown) => typeof v === "string"))] as string[]
       : (existing.labelIds ?? [])
-    // ノード名の制約（ラベルの「ノード名は半角の英数字・記号だけ」）：全角を半角に直し空白を除く。合わなければ保存しない
+    // ノード名の制約（ラベルの「ノード名は半角の英数字・記号だけ」）：全角を半角に直し空白を除き大文字に寄せる。合わなければ保存しない
     const rule = applyNodeNameRule(typedName, labelIds, await codeNameLabels(existing.projectId))
     if (!rule.ok) return NextResponse.json({ error: rule.error }, { status: 400 })
     const name = rule.name
-    const normalized = normalizeName(name)
+    const normalized = widthFoldName(name)
+
+    // 名前・ラベルを変えた結果、同じラベルに同じ名前のノードができるときは保存しない（登録と同じ判定）
+    if (name !== existing.name || !sameLabelSet(labelIds, existing.labelIds)) {
+      const dup = await findSameName(container, existing.projectId, name, labelIds, id)
+      if (dup) return NextResponse.json({ error: dup.error, existing: dup.node }, { status: 409 })
+    }
 
     const merged: GraphNode = {
       ...existing,
@@ -80,11 +87,11 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
       updatedBy: actor,
       updatedAt: new Date().toISOString(),
     }
-    // 名寄せチェック済みのノードの名前が実質変わったら、未チェックへ差し戻す
+    // 名寄せチェック済みのノードの名前が変わったら（全角・半角の違いだけの変更は除く）、未チェックへ差し戻す
     if (
       existing.status === "confirmed" &&
       body.status === undefined &&
-      normalizeName(existing.name) !== normalized
+      widthFoldName(existing.name) !== normalized
     ) {
       merged.status = "provisional"
     }

@@ -64,6 +64,11 @@ export function LabelsScreen({ initialSelectedId, active }: { initialSelectedId?
   const { groups, setGroups, refresh: refreshGroups } = useGroups(projectId, "class")
   const [showGroupManager, setShowGroupManager] = useState(false)
   const [viewMode, setViewMode] = useState<BoardViewMode>("list")
+  // ボードに切り替えた時点で選択を外し、右の基本情報ペインを閉じる
+  const changeViewMode = (mode: BoardViewMode) => {
+    setViewMode(mode)
+    if (mode === "board") setSelectedId(null)
+  }
   const [collapsedGroupKeys, setCollapsedGroupKeys] = useState<Set<string>>(new Set())
 
   // 確認（承認）
@@ -392,7 +397,7 @@ export function LabelsScreen({ initialSelectedId, active }: { initialSelectedId?
           <div className="flex items-center justify-between gap-3 px-6 py-3">
             <div className="flex min-w-0 items-center gap-3">
               <h2 className="shrink-0 text-base font-semibold text-foreground">ラベル一覧</h2>
-              <ViewToggle value={viewMode} onChange={setViewMode} />
+              <ViewToggle value={viewMode} onChange={changeViewMode} />
               <button
                 type="button"
                 className="shrink-0 text-xs text-muted-foreground underline-offset-2 hover:underline disabled:opacity-50"
@@ -588,7 +593,7 @@ export function LabelsScreen({ initialSelectedId, active }: { initialSelectedId?
                     <p className="text-xs text-muted-foreground">
                       文書中でこのラベルを指す別の呼び方。抽出時に読み替えます
                       （例：商品ラベルの「製品」→「製品名：アクトチェア」を商品として登録）。
-                      個体の言い換えである「別名」はノード名寄せで扱います。
+                      個体の言い換えである「別名」は、ノード画面の名寄せで扱います。
                     </p>
                   </div>
                   <div className="space-y-1.5">

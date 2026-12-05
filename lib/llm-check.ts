@@ -10,6 +10,8 @@
 // 選んで実行したときに、各画面と同じ API を通して行う。
 
 import { normalizeName, toHalfWidthCode } from "@/lib/normalize"
+import { missingLabels } from "@/lib/label-implied"
+export { impliedLabels } from "@/lib/label-implied"
 import { appendJoined, applyNodeNameRule, hasCodeNameLabel } from "@/lib/node-name-rule"
 import { CHOICE_TYPE, matchOption } from "@/lib/property-options"
 import { callStructured } from "@/lib/llm-client"
@@ -52,11 +54,12 @@ function typeByName(relTypes: RelationshipType[], name: string): RelationshipTyp
     relTypes.find((t) => !!t.nameEn && enKey(t.nameEn) === enKey(name))
 }
 
+// 文書の名前を既存ノードに当てるのは、名前（または名寄せでまとめた別名）が同じときだけ。
+// 長音・記号・大文字小文字の違いを同じとはみなさない（登録の重複の判定と同じ）。
 function liveNodeByName(nodes: GraphNode[], name: string): GraphNode[] {
-  const key = normalizeName(name)
+  const key = name.trim()
   if (!key) return []
-  return nodes.filter((n) => n.status !== "merged" &&
-    (normalizeName(n.name) === key || (n.aliases ?? []).some((a) => normalizeName(a) === key)))
+  return nodes.filter((n) => n.status !== "merged" && (n.name === key || (n.aliases ?? []).includes(key)))
 }
 
 const sameSet = (a: string[], b: string[]) =>
@@ -79,40 +82,6 @@ function rejector(stage: RejectedCandidate["stage"]) {
   }
 }
 
-// ───────────────────────── ラベルの付け方の実績 ─────────────────────────
-
-// 既存ノードで「X が付いたノードには必ず Y も付いている」組み合わせを集める
-// （X が付いたノードが2件以上あるものだけ）。親子関係の設定ではなく、データから読み取った傾向。
-// 上位ラベルの付け忘れを、抽出の指示と候補の警告の両方で防ぐために使う。予約ラベルは対象にしない。
-export function impliedLabels(nodes: GraphNode[], labels: Label[]): Map<string, string[]> {
-  const system = new Set(labels.filter((l) => l.system).map((l) => l.id))
-  const count = new Map<string, number>()
-  const co = new Map<string, Map<string, number>>()
-  for (const n of nodes) {
-    if (n.status === "merged") continue
-    const ids = [...new Set(n.labelIds ?? [])].filter((id) => !system.has(id))
-    for (const x of ids) {
-      count.set(x, (count.get(x) ?? 0) + 1)
-      const m = co.get(x) ?? new Map<string, number>()
-      for (const y of ids) if (y !== x) m.set(y, (m.get(y) ?? 0) + 1)
-      co.set(x, m)
-    }
-  }
-  const out = new Map<string, string[]>()
-  for (const [x, n] of count) {
-    if (n < 2) continue
-    const ys = [...(co.get(x) ?? new Map<string, number>())].filter(([, c]) => c === n).map(([y]) => y)
-    if (ys.length) out.set(x, ys)
-  }
-  return out
-}
-
-function missingLabels(labelIds: string[], implied: Map<string, string[]>): string[] {
-  const have = new Set(labelIds)
-  const out = new Set<string>()
-  for (const x of labelIds) for (const y of implied.get(x) ?? []) if (!have.has(y)) out.add(y)
-  return [...out]
-}
 
 // ───────────────────────── スキーマのチェック ─────────────────────────
 
@@ -511,7 +480,7 @@ export function checkGraph(raws: GraphRaw[], ctx: GraphContext, implied: Map<str
   let codeNameRejected = 0
   for (const raw of raws) for (const n of raw.nodes ?? []) {
     const writtenName = n.name.trim()
-    if (!normalizeName(writtenName)) continue
+    if (!writtenName) continue
     const labelIds = [...new Set((n.labels ?? []).map((t) => labelByTerm(labels, t)).filter((l): l is Label => !!l && !l.system).map((l) => l.id))]
     // カテゴリノードには予約ラベル「カテゴリ」を付ける（LLM には名前で書かせず、isCategory で受け取る）
     if (n.isCategory) {
@@ -523,12 +492,13 @@ export function checkGraph(raws: GraphRaw[], ctx: GraphContext, implied: Map<str
     if (!rule.ok) {
       codeNameRejected++
       rejected.add("ノード", writtenName, rule.error)
-      for (const k of [writtenName, n.sourceText ?? ""]) if (k.trim()) rejectedNodeNames.set(normalizeName(k), writtenName)
+      for (const k of [writtenName, n.sourceText ?? ""]) if (k.trim()) rejectedNodeNames.set(k.trim(), writtenName)
       continue
     }
     const name = rule.name
     const isCode = hasCodeNameLabel(labelIds, labels)
-    const key = isCode ? `code:${name}` : normalizeName(name)
+    // 名前は一字一句で比べる（登録の重複の判定と同じ。長音・記号・大文字小文字の違いで1つの候補にまとめない）
+    const key = isCode ? `code:${name}` : name
     const sameName = isCode
       ? nodes.filter((x) => x.status !== "merged" && x.name === name)
       : liveNodeByName(nodes, name)
@@ -608,7 +578,7 @@ export function checkGraph(raws: GraphRaw[], ctx: GraphContext, implied: Map<str
     } else {
       if (!byName.has(key)) byName.set(key, cand)
       // リレーションシップの端に、文書中の表記のまま書かれることもあるので、その表記でも引けるようにする
-      const srcKey = normalizeName(n.sourceText ?? "")
+      const srcKey = (n.sourceText ?? "").trim()
       if (srcKey && !byName.has(srcKey)) byName.set(srcKey, cand)
     }
     nodeCands.push(cand)
@@ -630,7 +600,7 @@ export function checkGraph(raws: GraphRaw[], ctx: GraphContext, implied: Map<str
     if (existing) return { kind: "node", id: existing.id }
     const codeCand = codeCandByName.get(code)
     if (codeCand) return { kind: "candidate", id: codeCand.id }
-    const cand = byName.get(normalizeName(name))
+    const cand = byName.get(name.trim())
     return cand ? { kind: "candidate", id: cand.id } : null
   }
   // ラベルペアの照合に使うラベル。ノード候補は、実績から足りないとわかったラベルも含めて見る
@@ -659,7 +629,7 @@ export function checkGraph(raws: GraphRaw[], ctx: GraphContext, implied: Map<str
     // 一覧で読めるよう、タイプは登録済みの日本語の名前で出す（引き当てられなかったときだけ LLM が書いたまま）
     const summary = `${r.startNode} →${type?.name ?? r.relationshipType}→ ${r.endNode}`
     // 端のノードが、ノード名の制約に合わず外したものなら、このリレーションシップも外す
-    const rejectedEnd = [!start && rejectedNodeNames.get(normalizeName(r.startNode)), !end && rejectedNodeNames.get(normalizeName(r.endNode))].filter(Boolean)
+    const rejectedEnd = [!start && rejectedNodeNames.get(r.startNode.trim()), !end && rejectedNodeNames.get(r.endNode.trim())].filter(Boolean)
     if (rejectedEnd.length > 0) {
       codeNameEnds++
       rejected.add("リレーションシップ", summary, `端のノード「${rejectedEnd.join("」「")}」を、ノード名の制約（半角の英数字・記号だけ）に合わないため外した`)

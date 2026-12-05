@@ -65,7 +65,7 @@ export type Label = {
   // 設計制約・故障モードなど品質に関わるものに使う（図面番号のようにどこにでも出るものには使わない）。
   recordSources?: boolean
   // ノード名は半角の英数字・記号だけ、という制約。オンのラベルが付いたノードは、どの経路で登録・編集するときも、
-  // 名前の全角を半角に直し空白を除いてから保存し、それでも半角の英数字・記号以外の文字が残る名前は登録しない（lib/node-name-rule.ts）。
+  // 名前の全角を半角に直し空白を除き英字の小文字を大文字に寄せてから保存し、それでも半角の英数字・記号以外の文字が残る名前は登録しない（lib/node-name-rule.ts）。
   // 品目番号・管理表番号のように、番号を名前にするラベルに使う。
   codeName?: boolean
   // 予約ラベルのときだけ入る。通常のラベルは未設定。
@@ -97,7 +97,6 @@ export type RelationshipType = {
   labelPairs: LabelPair[]
   // 成立条件の項目（具体値は持たない。値はリレーションシップ側）
   conditions?: ConditionSlot[]
-  parentRelTypeId?: string | null
   createdBy?: string
   updatedBy?: string
   createdAt: string
@@ -130,11 +129,14 @@ export type GraphNode = {
   order?: number
   // --- 名寄せ ---
   status?: NodeStatus
-  // 照合キー（lib/normalize.ts の normalizeName(name)）
+  // 名寄せの候補を束ねる照合キー（lib/normalize.ts の widthFoldName(name)。全角・半角の違いだけを吸収）。
+  // 古いデータには別の読み替えで作った値が残っているので、照合では名前から求め直す
   normalizedName?: string
   // このノードが代表として吸収した別名（表記揺れ）
   aliases?: string[]
   mergedInto?: string | null
+  // 統合したとき代表へ付け替えたリレーションシップ（統合済みノードに残す）。統合を解除したら元へ戻す
+  relinkedRelationships?: RelinkedRelationship[]
   // 出典（文書名）。任意で、複数持てる（同じノードが複数の文書に出てくるため）。
   // 自動で足すのは「出典を記録する」ラベル（Label.recordSources）が付いたノードだけ。手ではどのノードにも入れられる。
   sourceDocNames?: string[]
@@ -208,6 +210,9 @@ export type Relationship = {
 // ─────────────────────────────────────────────
 // 名寄せ辞書（確定した名寄せ結果）。1件＝1つの「別名→代表ノード」対応。
 // ─────────────────────────────────────────────
+// 統合で付け替えたリレーションシップ。start／end は、どちらの端をこのノードから代表へ付け替えたか
+export type RelinkedRelationship = { id: string; start: boolean; end: boolean }
+
 export type NameResolutionMethod = "normalize" | "ngram" | "yomi" | "llm" | "manual"
 
 export type NodeNameResolution = {

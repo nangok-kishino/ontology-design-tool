@@ -73,6 +73,11 @@ export function RelationshipTypesScreen({
   const { groups, setGroups, refresh: refreshGroups } = useGroups(projectId, "relation")
   const [showGroupManager, setShowGroupManager] = useState(false)
   const [viewMode, setViewMode] = useState<BoardViewMode>("list")
+  // ボードに切り替えた時点で選択を外し、右の基本情報ペインを閉じる
+  const changeViewMode = (mode: BoardViewMode) => {
+    setViewMode(mode)
+    if (mode === "board") setSelectedId(null)
+  }
   const [collapsedGroupKeys, setCollapsedGroupKeys] = useState<Set<string>>(new Set())
 
   const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set())
@@ -439,7 +444,10 @@ export function RelationshipTypesScreen({
               </SelectTrigger>
               <SelectContent className="max-h-72">
                 {sortedLabels.map((l) => (
-                  <SelectItem key={l.id} value={l.id}>{l.name}</SelectItem>
+                  <SelectItem key={l.id} value={l.id}>
+                    {l.name}
+                    {l.nameEn && <span className="ml-1.5 text-xs text-muted-foreground">{l.nameEn}</span>}
+                  </SelectItem>
                 ))}
               </SelectContent>
             </Select>
@@ -451,7 +459,10 @@ export function RelationshipTypesScreen({
               </SelectTrigger>
               <SelectContent className="max-h-72">
                 {sortedLabels.map((l) => (
-                  <SelectItem key={l.id} value={l.id}>{l.name}</SelectItem>
+                  <SelectItem key={l.id} value={l.id}>
+                    {l.name}
+                    {l.nameEn && <span className="ml-1.5 text-xs text-muted-foreground">{l.nameEn}</span>}
+                  </SelectItem>
                 ))}
               </SelectContent>
             </Select>
@@ -524,7 +535,7 @@ export function RelationshipTypesScreen({
           <div className="flex items-center justify-between gap-3 px-6 py-3">
             <div className="flex min-w-0 items-center gap-3">
               <h2 className="shrink-0 text-base font-semibold text-foreground">リレーションシップタイプ一覧</h2>
-              <ViewToggle value={viewMode} onChange={setViewMode} />
+              <ViewToggle value={viewMode} onChange={changeViewMode} />
               <button type="button"
                 className="shrink-0 text-xs text-muted-foreground underline-offset-2 hover:underline disabled:opacity-50"
                 onClick={() => setShowGroupManager(true)} disabled={!currentProject}>

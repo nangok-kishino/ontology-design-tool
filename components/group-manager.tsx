@@ -1,7 +1,7 @@
 "use client"
 
-// 整理用グループの取得・管理。クラス管理／リレーション管理の双方から使う。
-//   クラス用とリレーション用の一覧は完全に別で、名前が同じでも別のグループになる。
+// 整理用グループの取得・管理。ラベル管理／リレーションシップタイプ管理の双方から使う。
+//   ラベルグループとタイプグループの一覧は完全に別で、名前が同じでも別のグループになる。
 //   どちらを扱うかは target で指定する。
 
 import { useCallback, useEffect, useState } from "react"
@@ -143,13 +143,13 @@ export function GroupManagerDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>{target === "class" ? "クラス" : "リレーション"}のグループを管理</DialogTitle>
+          <DialogTitle>{target === "class" ? "ラベルグループ" : "タイプグループ"}を管理</DialogTitle>
         </DialogHeader>
         <div className="space-y-3 py-2">
           <p className="text-xs text-muted-foreground">
-            {target === "class" ? "クラス" : "リレーション"}を束ねて見るための整理用の区分です。
+            {target === "class" ? "ラベル" : "リレーションシップタイプ"}を束ねて見るための整理用の区分です。
             オントロジーの意味には影響せず、Neo4jへのエクスポートにも含まれません。
-            {target === "class" ? "リレーション" : "クラス"}のグループとは別に管理します。
+            {target === "class" ? "タイプグループ" : "ラベルグループ"}とは別に管理します。
           </p>
 
           <div className="max-h-72 space-y-2 overflow-y-auto pr-1">
@@ -211,7 +211,7 @@ export function GroupManagerDialog({
 
           {removedCount > 0 && (
             <p className="text-xs text-amber-600">
-              保存すると {removedCount} 件のグループが削除され、所属していたクラス・リレーションは「未分類」に戻ります。
+              保存すると {removedCount} 件のグループが削除され、所属していた{target === "class" ? "ラベル" : "リレーションシップタイプ"}は「未分類」に戻ります。
             </p>
           )}
           {error && <p className="text-xs text-destructive">{error}</p>}

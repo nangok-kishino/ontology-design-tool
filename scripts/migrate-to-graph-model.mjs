@@ -118,7 +118,6 @@ for (const r of relations.filter(inLiveProject)) {
       sourceLabelId: p.sourceClassId,
       targetLabelId: p.targetClassId,
     })),
-    parentRelTypeId: parentRelationId ?? null,
   })
 }
 

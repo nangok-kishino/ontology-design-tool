@@ -55,6 +55,12 @@ export function RelationshipGroupPanel({
     return rels.every((r) => canon(conditionSetsOf(r)) === key) ? first : null
   }, [rels])
 
+  // 出典：全件で同じならその文、違えば null
+  const commonSource = useMemo(() => {
+    const first = rels[0].sourceDocName ?? ""
+    return rels.every((r) => (r.sourceDocName ?? "") === first) ? first : null
+  }, [rels])
+
   // 根拠：全件で同じならその文、違えば null
   const commonEvidence = useMemo(() => {
     const first = rels[0].evidence ?? ""
@@ -101,6 +107,13 @@ export function RelationshipGroupPanel({
         <p className="text-xs text-muted-foreground">
           選んだ{rels.length}件で共通の内容です。ここでは編集できません。
         </p>
+
+        <section className="space-y-3">
+          <SectionHeader icon={FileText} title="出典" />
+          {commonSource === null ? <Differs />
+            : commonSource === "" ? <Differs text="未入力" />
+            : <p className="whitespace-pre-wrap rounded-lg border border-border bg-muted/30 px-3 py-2 text-sm text-foreground">{commonSource}</p>}
+        </section>
 
         <section className="space-y-3">
           <SectionHeader icon={FileText} title="根拠" />

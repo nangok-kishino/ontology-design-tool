@@ -6,7 +6,7 @@
 // 1件ずつ開いて回らずに一気に埋められるようにするためだけのもので、別の辞書ではない。
 //
 // 【同義語と別名の違い】同義語は「種類」の言い換え（商品ラベルの「製品」）、
-// 別名は「個体」の言い換え（ポンプA が吸収した P-A）。後者はノード名寄せで扱う。
+// 別名は「個体」の言い換え（ポンプA が吸収した P-A）。後者はノード画面の名寄せで扱う。
 
 import { useCallback, useEffect, useMemo, useState } from "react"
 import { Loader2, Save, Search } from "lucide-react"
@@ -121,7 +121,7 @@ export function LabelSynonymsScreen({ active }: { active?: boolean }) {
           <p className="text-xs text-muted-foreground">
             文書中でそのラベルを指す別の呼び方を登録します。抽出のときに読み替えに使います
             （例：商品ラベルに「製品」を登録すると、「製品名：アクトチェア」のアクトチェアを商品のノードとして抽出）。
-            個体の言い換えである「別名」はノード名寄せで扱います。
+            個体の言い換えである「別名」は、ノード画面の名寄せで扱います。
           </p>
         </div>
 

@@ -366,9 +366,6 @@ export function RelationshipDetailPanel({
             <div className="space-y-1.5">
               <FieldLabel className="text-sm font-medium">リレーションシップタイプ</FieldLabel>
               <p className="text-sm text-foreground">{selected.relTypeName}</p>
-              <p className="text-xs text-muted-foreground">
-                タイプは変えられません（成立条件・プロパティがタイプごとの定義のため）。変えたいときは作り直してください。
-              </p>
             </div>
             <div className="space-y-1.5">
               <FieldLabel className="text-sm font-medium">
@@ -416,6 +413,9 @@ export function RelationshipDetailPanel({
             「{selected.startNodeName} → {selected.relTypeName} → {selected.endNodeName}」を削除します。
             この操作は取り消せません。
           </p>
+          {deriveGraphConfirmation(selected.confirmations).confirmed && (
+            <p className="text-sm font-medium text-destructive">確認済みです。本当に削除しますか？</p>
+          )}
           <DialogFooter>
             <Button variant="outline" onClick={() => setShowDelete(false)} disabled={deleting}>キャンセル</Button>
             <Button variant="destructive" onClick={handleDelete} disabled={deleting}>

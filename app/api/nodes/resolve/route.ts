@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server"
 import { getContainer } from "@/lib/cosmos"
 import { getPrincipalName } from "@/lib/auth"
 import { checkProjectAccess } from "@/lib/project-access"
-import { normalizeName } from "@/lib/normalize"
+import { widthFoldName } from "@/lib/normalize"
 import { addSourceDocName } from "@/lib/node-sources"
 import {
   CONTAINERS,
@@ -10,6 +10,7 @@ import {
   type NameResolutionMethod,
   type NodeNameResolution,
   type Relationship,
+  type RelinkedRelationship,
 } from "@/lib/graph-types"
 
 const RESOLUTIONS = CONTAINERS.nodeNameResolutions
@@ -17,7 +18,8 @@ const RESOLUTIONS = CONTAINERS.nodeNameResolutions
 // 名寄せの「単一の出口」。すべての確定操作（人の承認結果）をここに集約する。
 //   action=confirm : 未チェック → チェック済み（重複なし／別物として確定）。nodeIds[] を一括処理。
 //   action=merge   : loserId を canonicalId に統合。loser は統合済みになり、辞書へ登録する。
-//   action=unmerge : 統合済みノードを未チェックへ戻し、辞書エントリを削除する（取り消し）。
+//   action=unmerge : 統合の取り消し。統合済みノードを未チェックへ戻し、統合で足した辞書エントリを消し、
+//                    統合で代表へ付け替えたリレーションシップを元のノードへ戻す。
 //
 // 【原則】システムによる自動統合は一切しない。正規化で一致しても候補を出すだけで、
 // 確定はここを通した人の承認に限る。統合は削除ではなく「代表＋別名」で残す。
@@ -94,23 +96,15 @@ export async function POST(request: NextRequest) {
         updatedBy: actor,
         updatedAt: nowIso,
       })
-      await nodes.item(loserId, loserId).replace({
-        ...loser,
-        status: "merged",
-        mergedInto: canonicalId,
-        updatedBy: actor,
-        updatedAt: nowIso,
-      })
-
-      // 名寄せ辞書へ登録（loser の元表記＋その別名）
-      for (const alias of [loser.name, ...(loser.aliases ?? [])]) {
+      // 名寄せ辞書へ登録（loser の元表記）。loser がそれまでにまとめていた別名のエントリは、下で代表へ付け替える
+      {
         const record: NodeNameResolution = {
           id: crypto.randomUUID(),
           projectId,
           // 辞書のスコープは代表のラベル集合に合わせる（先頭ラベル。無ければプロジェクト全体）
           labelId: (canonical.labelIds ?? [])[0] ?? null,
-          alias,
-          normalizedAlias: normalizeName(alias),
+          alias: loser.name,
+          normalizedAlias: widthFoldName(loser.name),
           canonicalNodeId: canonicalId,
           method,
           approvedBy: actor,
@@ -119,7 +113,7 @@ export async function POST(request: NextRequest) {
         await resolutions.items.create(record)
       }
 
-      // loser を代表としていた既存の辞書エントリを canonical へ付け替える
+      // loser を代表としていた既存の辞書エントリを canonical へ付け替える（統合を解除したら loser へ戻す）
       const { resources: pointingToLoser } = await resolutions.items
         .query<NodeNameResolution>({
           query: "SELECT * FROM c WHERE c.projectId = @p AND c.canonicalNodeId = @loser",
@@ -140,6 +134,10 @@ export async function POST(request: NextRequest) {
           parameters: [{ name: "@p", value: projectId }, { name: "@id", value: loserId }],
         })
         .fetchAll()
+      // どのリレーションシップのどちらの端を付け替えたかを統合済みノードに残す（統合を解除したら元へ戻す）
+      const relinked: RelinkedRelationship[] = rels.map((r) => ({
+        id: r.id, start: r.startNodeId === loserId, end: r.endNodeId === loserId,
+      }))
       for (const r of rels) {
         await relContainer.item(r.id, r.id).replace({
           ...r,
@@ -153,6 +151,15 @@ export async function POST(request: NextRequest) {
           updatedAt: nowIso,
         })
       }
+
+      await nodes.item(loserId, loserId).replace({
+        ...loser,
+        status: "merged",
+        mergedInto: canonicalId,
+        relinkedRelationships: relinked,
+        updatedBy: actor,
+        updatedAt: nowIso,
+      })
 
       return NextResponse.json({ merged: loserId, canonical: canonicalId, relinked: rels.length })
     }
@@ -170,8 +177,9 @@ export async function POST(request: NextRequest) {
       }
       const canonicalId = node.mergedInto ?? null
 
+      const relinked = node.relinkedRelationships ?? []
       await nodes.item(nodeId, nodeId).replace({
-        ...node, status: "provisional", mergedInto: null, updatedBy: actor, updatedAt: nowIso,
+        ...node, status: "provisional", mergedInto: null, relinkedRelationships: [], updatedBy: actor, updatedAt: nowIso,
       })
 
       if (canonicalId) {
@@ -185,22 +193,42 @@ export async function POST(request: NextRequest) {
             updatedAt: nowIso,
           })
         }
-        const { resources: toDelete } = await resolutions.items
+        // 統合で足した辞書エントリ（このノードの名前）は消し、統合で代表へ付け替えたエントリ（このノードの別名）は戻す
+        const { resources: entries } = await resolutions.items
           .query<NodeNameResolution>({
-            query:
-              "SELECT * FROM c WHERE c.projectId = @p AND c.canonicalNodeId = @canon AND c.alias = @alias",
-            parameters: [
-              { name: "@p", value: projectId },
-              { name: "@canon", value: canonicalId },
-              { name: "@alias", value: node.name },
-            ],
+            query: "SELECT * FROM c WHERE c.projectId = @p AND c.canonicalNodeId = @canon",
+            parameters: [{ name: "@p", value: projectId }, { name: "@canon", value: canonicalId }],
           })
           .fetchAll()
-        for (const r of toDelete) await resolutions.item(r.id, r.id).delete()
+        const ownAliases = new Set(node.aliases ?? [])
+        for (const r of entries) {
+          if (r.alias === node.name) await resolutions.item(r.id, r.id).delete()
+          else if (ownAliases.has(r.alias)) await resolutions.item(r.id, r.id).replace({ ...r, canonicalNodeId: nodeId })
+        }
+
+        // 統合で代表へ付け替えたリレーションシップを、このノードへ戻す（その後に別の端へ付け替えられたものは触らない）
+        const relContainer = await getContainer(CONTAINERS.relationships)
+        for (const x of relinked) {
+          const { resource: r } = await relContainer.item(x.id, x.id).read<Relationship>()
+          if (!r) continue
+          const backStart = x.start && r.startNodeId === canonicalId
+          const backEnd = x.end && r.endNodeId === canonicalId
+          if (!backStart && !backEnd) continue
+          await relContainer.item(r.id, r.id).replace({
+            ...r,
+            startNodeId: backStart ? nodeId : r.startNodeId,
+            startNodeName: backStart ? node.name : r.startNodeName,
+            startNodeLabelIds: backStart ? (node.labelIds ?? []) : r.startNodeLabelIds,
+            endNodeId: backEnd ? nodeId : r.endNodeId,
+            endNodeName: backEnd ? node.name : r.endNodeName,
+            endNodeLabelIds: backEnd ? (node.labelIds ?? []) : r.endNodeLabelIds,
+            updatedBy: actor,
+            updatedAt: nowIso,
+          })
+        }
       }
 
-      // 付け替えたリレーションシップは戻さない（どれが元々どちらの分だったか決められないため）
-      return NextResponse.json({ unmerged: nodeId })
+      return NextResponse.json({ unmerged: nodeId, restored: relinked.length })
     }
 
     return NextResponse.json({ error: "不明な action です" }, { status: 400 })

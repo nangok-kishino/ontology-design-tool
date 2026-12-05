@@ -74,7 +74,6 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     const outTypes: RelationshipType[] = relTypes.map((t) => ({
       ...strip(t), id: T.get(t.id)!, projectId,
       labelPairs: (t.labelPairs ?? []).map((p) => ({ sourceLabelId: mapL(p.sourceLabelId), targetLabelId: mapL(p.targetLabelId) })),
-      parentRelTypeId: t.parentRelTypeId ? T.get(t.parentRelTypeId) ?? null : t.parentRelTypeId,
     }))
     const outProps: PropertyDef[] = propertyDefs.map((d) => ({
       ...strip(d), id: crypto.randomUUID(), projectId,

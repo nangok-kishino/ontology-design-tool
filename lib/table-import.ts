@@ -569,7 +569,7 @@ export function buildPlan(setting: TableImportSettingBody, tables: ReadTables, r
       open.lastIndex = i
       if (open.excluded) { excludedRowCount++; continue }
       if (isExpansionRow(r)) {
-        skip(r, "展開の行（ノードにしない）")
+        skip(r, "展開の行（登録しない）")
         continue
       }
       if (!hasAll(r)) {

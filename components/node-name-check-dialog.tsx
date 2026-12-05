@@ -1,20 +1,24 @@
 "use client"
 
-// ノード名寄せ（グラフデータ作成）。未チェックのノードを並べ、同じものを束ねて確定する。
+// ノード名寄せ（グラフデータ作成）。統合済み以外のノードを名寄せ済みかどうかに関わらず並べ、同じものを束ねて確定する。
+// 品番・SO のような「ノード名は半角の英数字・記号だけ」のラベル（Label.codeName）のノードは、
+// 名寄せ（統合・別名）を使わない決まりなので出さない。
 //
-// 【原則】システムは自動で統合しない。正規化して一致したものは最初から入れ子で
+// 【原則】システムは自動で統合しない。全角・半角の違いだけのものは最初から入れ子で
 // 提示するが、それは下ごしらえであって確定ではない。確定は必ずこの画面の操作から
 // /api/nodes/resolve を通る（docs/graph-model.md §5、名寄せ設計の原則A・B）。
 //
-// 照合のスコープは「ラベル集合が完全一致 × 正規化した名前」。ラベルが違えば
+// 下ごしらえのスコープは「ラベル集合が完全一致 × 全角・半角の違いだけの名前」。ラベルが違えば
 // 別物として扱う（カテゴリノードの「支柱」と個体の「支柱」が束ねられないように）。
 // ただし人が手で重ねる分には、ラベルが違っても統合できる。
+//
+// 統合する束で、代表と配下のプロパティの値が違うときは、確定の前に代表に残す値を人が選ぶ（自動では移さない）。
 
 import { useCallback, useEffect, useMemo, useState } from "react"
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Button } from "@/components/ui/button"
 import { cn } from "@/lib/utils"
-import { normalizeName } from "@/lib/normalize"
+import { widthFoldName } from "@/lib/normalize"
 import { LabelChips } from "@/components/label-chip"
 import type { GraphNode, Label } from "@/lib/graph-types"
 import { Check, CheckCheck, Loader2 } from "lucide-react"
@@ -25,6 +29,22 @@ import {
 
 // 1つの束＝代表ノード1つ＋統合される配下（別名）ノード群
 type Bundle = { canonical: GraphNode; children: GraphNode[] }
+
+// 下ごしらえの照合キー：ラベル集合＋全角・半角の違いだけを吸収した名前
+const bundleKey = (n: GraphNode) => `${[...(n.labelIds ?? [])].sort().join("|")}::${widthFoldName(n.name)}`
+
+// 束の中で、代表と配下の値が食い違うプロパティ（どちらかが空のものも含む）
+type PropChoice = { canonicalId: string; key: string; values: string[] }
+function propertyConflicts(b: Bundle): PropChoice[] {
+  const members = [b.canonical, ...b.children]
+  const keys = new Set(members.flatMap((m) => Object.keys(m.properties ?? {})))
+  const out: PropChoice[] = []
+  for (const key of keys) {
+    const values = [...new Set(members.map((m) => (m.properties ?? {})[key] ?? ""))]
+    if (values.length > 1) out.push({ canonicalId: b.canonical.id, key, values })
+  }
+  return out
+}
 
 function NodeChip({
   node,
@@ -108,6 +128,8 @@ export function NodeNameCheckDialog({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [activeId, setActiveId] = useState<string | null>(null)
+  // 統合する束でプロパティの値が食い違うとき、代表に残す値を選ぶ段階（キー：代表のid::プロパティ名）
+  const [choices, setChoices] = useState<Record<string, string> | null>(null)
 
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 6 } }))
   const labelById = useMemo(() => new Map(labels.map((l) => [l.id, l])), [labels])
@@ -122,13 +144,14 @@ export function NodeNameCheckDialog({
     setError(null)
     try {
       const all: GraphNode[] = await fetch(`/api/nodes?projectId=${projectId}`).then((r) => r.json())
-      const unchecked = (Array.isArray(all) ? all : []).filter(
-        (n) => (n.status ?? "confirmed") === "provisional",
+      const codeLabelIds = new Set(labels.filter((l) => l.codeName).map((l) => l.id))
+      const targets = (Array.isArray(all) ? all : []).filter(
+        (n) => n.status !== "merged" && !(n.labelIds ?? []).some((id) => codeLabelIds.has(id)),
       )
-      // 下ごしらえ：ラベル集合＋正規化名が一致するものだけ、最初から入れ子で提示する
+      // 下ごしらえ：ラベル集合が同じで、名前が全角・半角の違いだけのものを、最初から入れ子で提示する
       const buckets = new Map<string, GraphNode[]>()
-      for (const n of unchecked) {
-        const key = `${[...(n.labelIds ?? [])].sort().join("|")}::${n.normalizedName ?? normalizeName(n.name)}`
+      for (const n of targets) {
+        const key = bundleKey(n)
         const arr = buckets.get(key)
         if (arr) arr.push(n)
         else buckets.set(key, [n])
@@ -142,15 +165,15 @@ export function NodeNameCheckDialog({
       initial.sort((a, b) => a.canonical.name.localeCompare(b.canonical.name, "ja"))
       setBundles(initial)
     } catch {
-      setError("未チェックのノードの取得に失敗しました")
+      setError("ノードの取得に失敗しました")
     } finally {
       setLoading(false)
     }
-  }, [projectId])
+  }, [projectId, labels])
 
   useEffect(() => {
     if (open) load()
-    else setBundles([])
+    else { setBundles([]); setChoices(null) }
   }, [open, load])
 
   const findNode = (id: string): GraphNode | null => {
@@ -217,7 +240,24 @@ export function NodeNameCheckDialog({
   const totalCount = bundles.reduce((n, b) => n + 1 + b.children.length, 0)
   const mergeCount = bundles.reduce((n, b) => n + b.children.length, 0)
 
-  const handleConfirm = async () => {
+  const conflicts = useMemo(
+    () => bundles.filter((b) => b.children.length > 0).flatMap(propertyConflicts),
+    [bundles],
+  )
+
+  // 確定：値の食い違いがあれば、先に代表に残す値を選んでもらう（初期値は代表の今の値）
+  const handleConfirm = () => {
+    if (conflicts.length > 0 && choices === null) {
+      setChoices(Object.fromEntries(conflicts.map((c) => {
+        const b = bundles.find((x) => x.canonical.id === c.canonicalId)!
+        return [`${c.canonicalId}::${c.key}`, (b.canonical.properties ?? {})[c.key] ?? ""]
+      })))
+      return
+    }
+    void execute()
+  }
+
+  const execute = async () => {
     if (!projectId) return
     setBusy(true)
     setError(null)
@@ -228,14 +268,23 @@ export function NodeNameCheckDialog({
           standaloneIds.push(b.canonical.id)
           continue
         }
-        // 配下を代表へ統合（merge が代表のチェック済み化もする）
+        // 代表に残すプロパティ：食い違うものは人が選んだ値（空を選んだら外す）、それ以外は代表の今の値
+        const canonicalProperties: Record<string, string> = { ...(b.canonical.properties ?? {}) }
+        for (const c of propertyConflicts(b)) {
+          const v = choices?.[`${b.canonical.id}::${c.key}`] ?? canonicalProperties[c.key] ?? ""
+          if (v === "") delete canonicalProperties[c.key]
+          else canonicalProperties[c.key] = v
+        }
+        // 配下を代表へ統合（merge が代表のチェック済み化もする）。
+        // 辞書に残す手法：全角・半角の違いだけで同じラベルなら「正規化」、それ以外は人が重ねたので「手で」
         for (const child of b.children) {
+          const method = bundleKey(child) === bundleKey(b.canonical) ? "normalize" : "manual"
           const res = await fetch("/api/nodes/resolve", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
               projectId, action: "merge",
-              loserId: child.id, canonicalId: b.canonical.id, method: "manual",
+              loserId: child.id, canonicalId: b.canonical.id, method, canonicalProperties,
             }),
           })
           if (!res.ok) throw new Error()
@@ -269,9 +318,48 @@ export function NodeNameCheckDialog({
           同じものだと思うノードは、カードを重ねて束ねてください。束ねた先（チェックの付いたカード）が代表になり、
           残りは代表の別名として統合されます。重ねていないものは「別物」としてそのまま確定します。
           <strong className="font-medium text-foreground">自動では統合しません。</strong>
-          ラベル・名前が完全に一致するものだけ、あらかじめ束ねて出しています。
+          ラベルが同じで、名前が全角・半角の違いだけのものを、あらかじめ束ねて出しています。
         </p>
 
+        {choices !== null ? (
+          <div className="flex-1 space-y-4 overflow-y-auto py-2">
+            <p className="text-sm text-muted-foreground">
+              統合する束で、プロパティの値が食い違っています。代表に残す値を選んでください。選ばなかった値は、統合済みのノードに残ります。
+            </p>
+            {bundles.filter((b) => b.children.length > 0).map((b) => {
+              const list = propertyConflicts(b)
+              if (list.length === 0) return null
+              return (
+                <div key={b.canonical.id} className="rounded-lg border border-border p-3">
+                  <div className="mb-2 text-sm font-semibold text-foreground">
+                    {b.canonical.name}
+                    <span className="ml-2 text-xs font-normal text-muted-foreground">
+                      （{b.children.map((c) => c.name).join("、")} を統合）
+                    </span>
+                  </div>
+                  <div className="space-y-2">
+                    {list.map((c) => {
+                      const k = `${c.canonicalId}::${c.key}`
+                      return (
+                        <div key={k} className="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm">
+                          <span className="w-32 shrink-0 text-muted-foreground">{c.key}</span>
+                          {c.values.map((v) => (
+                            <label key={v} className="flex items-center gap-1.5">
+                              <input type="radio" name={k} checked={choices[k] === v} disabled={busy}
+                                onChange={() => setChoices((prev) => ({ ...(prev ?? {}), [k]: v }))} />
+                              {v === "" ? <span className="text-muted-foreground">（空）</span> : v}
+                            </label>
+                          ))}
+                        </div>
+                      )
+                    })}
+                  </div>
+                </div>
+              )
+            })}
+            {error && <p className="text-sm text-destructive">{error}</p>}
+          </div>
+        ) : (
         <div className="flex-1 overflow-y-auto py-2">
           {loading ? (
             <div className="flex h-40 items-center justify-center text-muted-foreground">
@@ -282,7 +370,7 @@ export function NodeNameCheckDialog({
           ) : bundles.length === 0 ? (
             <div className="flex flex-col items-center gap-2 py-12 text-center text-sm text-muted-foreground">
               <CheckCheck className="h-8 w-8 text-emerald-500" />
-              名寄せチェックが必要なノードはありません。
+              名寄せできるノードはありません。
             </div>
           ) : (
             <DndContext
@@ -309,16 +397,22 @@ export function NodeNameCheckDialog({
             </DndContext>
           )}
         </div>
+        )}
 
         {bundles.length > 0 && (
           <DialogFooter className="flex-col items-stretch gap-2 sm:flex-row sm:items-center sm:justify-between">
             <span className="text-xs text-muted-foreground">
-              {totalCount}件が未チェック{mergeCount > 0 ? `／うち ${mergeCount}件を統合` : ""}
+              ノード {totalCount}件{mergeCount > 0 ? `／うち ${mergeCount}件を統合` : ""}
             </span>
-            <Button onClick={handleConfirm} disabled={busy}>
-              {busy && <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />}
-              この内容で名寄せを確定する
-            </Button>
+            <div className="flex gap-2">
+              {choices !== null && (
+                <Button variant="outline" onClick={() => setChoices(null)} disabled={busy}>戻る</Button>
+              )}
+              <Button onClick={handleConfirm} disabled={busy}>
+                {busy && <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />}
+                {choices !== null ? "この値で名寄せを確定する" : "この内容で名寄せを確定する"}
+              </Button>
+            </div>
           </DialogFooter>
         )}
       </DialogContent>

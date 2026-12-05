@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server"
 import { getContainer } from "@/lib/cosmos"
 import { getPrincipalName } from "@/lib/auth"
 import { checkProjectAccess } from "@/lib/project-access"
-import { isHalfWidthCode, normalizeName, toHalfWidthCode } from "@/lib/normalize"
+import { isHalfWidthCode, toHalfWidthCode, widthFoldName } from "@/lib/normalize"
 import { retryThrottled, runWithConcurrency } from "@/lib/concurrency"
 import {
   CONTAINERS,
@@ -13,7 +13,8 @@ import {
   type Relationship,
   type RelationshipType,
 } from "@/lib/graph-types"
-import { addSourceDocName } from "@/lib/node-sources"
+import { addSourceDocName, recordsSources } from "@/lib/node-sources"
+import { recordingLabels } from "@/lib/node-sources-server"
 import {
   TABLE_IMPORT_RECORD_CONTAINER,
   detailProperties,
@@ -27,7 +28,7 @@ import {
 } from "@/lib/table-import"
 import { cleanModels, soPartsSetting } from "@/lib/so-parts-import"
 
-// 表の取り込みの登録。画面が取り込み案を小分けにして順に送ってくる。
+// SO部品摘要表の取り込みの登録。画面が取り込み案を小分けにして順に送ってくる。
 //   check   … 登録の前に、ラベル・リレーションシップタイプ・プロパティ定義の有無と、既に登録済みのものを返す
 //   schema  … 足りないプロパティ定義を作る
 //   headers … 始点ノード（例：SO）を作る。同じ行から作ったものは「登録済み」として飛ばす
@@ -90,8 +91,8 @@ async function loadSchema(projectId: string, s: TableImportSettingBody): Promise
 async function labelNodes(projectId: string, labelId: string) {
   const container = await getContainer(CONTAINERS.nodes)
   const { resources } = await container.items
-    .query<Pick<GraphNode, "id" | "name" | "properties" | "status">>({
-      query: "SELECT c.id, c.name, c.properties, c.status FROM c WHERE c.projectId = @p AND ARRAY_CONTAINS(c.labelIds, @l)",
+    .query<Pick<GraphNode, "id" | "name" | "labelIds" | "properties" | "status">>({
+      query: "SELECT c.id, c.name, c.labelIds, c.properties, c.status FROM c WHERE c.projectId = @p AND ARRAY_CONTAINS(c.labelIds, @l)",
       parameters: [{ name: "@p", value: projectId }, { name: "@l", value: labelId }],
     })
     .fetchAll()
@@ -108,7 +109,7 @@ function newNode(projectId: string, name: string, labelId: string, properties: R
     properties,
     ...(sourceDocNames.length > 0 ? { sourceDocNames } : {}),
     status: "provisional",
-    normalizedName: normalizeName(name),
+    normalizedName: widthFoldName(name),
     registeredBy: actor,
     registeredAt: now,
     updatedBy: actor,
@@ -117,6 +118,8 @@ function newNode(projectId: string, name: string, labelId: string, properties: R
 }
 
 export async function POST(request: NextRequest) {
+  // 失敗の文言を操作に合わせるため、try の外で持つ（check は抽出、ほかは登録）
+  let action = ""
   try {
     const body = await request.json()
     const projectId: string = body.projectId
@@ -127,7 +130,7 @@ export async function POST(request: NextRequest) {
     const setting = soPartsSetting(cleanModels(body.models))
     const actor = getPrincipalName(request)
     const schema = await loadSchema(projectId, setting)
-    const action: string = body.action
+    action = typeof body.action === "string" ? body.action : ""
 
     if (action === "check") {
       const recC = await getContainer(TABLE_IMPORT_RECORD_CONTAINER)
@@ -140,16 +143,20 @@ export async function POST(request: NextRequest) {
       const headers = schema.headerLabel ? await labelNodes(projectId, schema.headerLabel.id) : []
       const details = schema.detailLabel ? await labelNodes(projectId, schema.detailLabel.id) : []
       const headerIds = new Set(headers.map((n) => n.id))
+      // ノードに出典を足すかどうか（ラベルの「出典を記録する」がオンのノードだけ）。画面の表示に使う
+      const recLabels = await recordingLabels(projectId)
       return NextResponse.json({
         problems: schema.problems,
         missingProps: schema.missingProps,
         headerNames: headers.map((n) => n.name),
-        headerNodes: headers.map((n) => ({ id: n.id, name: n.name })),
+        headerNodes: headers.map((n) => ({ id: n.id, name: n.name, recordSources: recordsSources(n, recLabels) })),
         // 記録が残っていても、ノードが消されていれば登録済みとはみなさない
         records: records.filter((r) => headerIds.has(r.nodeId)),
-        details: details.map((n) => ({ id: n.id, name: n.name, properties: n.properties ?? {} })),
+        details: details.map((n) => ({ id: n.id, name: n.name, properties: n.properties ?? {}, recordSources: recordsSources(n, recLabels) })),
         // 始点・終点のラベルの、ノード名の制約（半角の英数字・記号だけ）。画面はこれに従って名前を直して見せる
         codeName: { header: !!schema.headerLabel?.codeName, detail: !!schema.detailLabel?.codeName },
+        // 始点・終点のラベルの「出典を記録する」。新しく作るノードに出典を足すかどうか
+        recordSources: { header: !!schema.headerLabel?.recordSources, detail: !!schema.detailLabel?.recordSources },
       })
     }
 
@@ -179,8 +186,8 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ created: schema.missingProps.length })
     }
 
-    // 表の取り込みでは、ラベルの「出典を記録する」の設定に関係なく、作る・つなぐノードとリレーションシップのすべてに
-    // エクセルのファイル名を出典として入れる（足すだけで、今ある出典は消さない）
+    // 出典：リレーションシップには必ずエクセルのファイル名を入れる。ノードに足すのは、ラベルの「出典を記録する」が
+    // オンのノードだけ（作るノード・つなぐ今あるノードとも）。足すだけで、今ある出典は消さない
 
     if (action === "headers") {
       const items: (PlannedHeader & { reuseNodeId?: string })[] = Array.isArray(body.items) ? body.items : []
@@ -191,6 +198,7 @@ export async function POST(request: NextRequest) {
         if (badHeader) return NextResponse.json({ error: `ラベル「${headerLabel.name}」のノード名は半角の英数字・記号だけです。「${badHeader.baseName}」は登録できません` }, { status: 400 })
       }
       const [nodeC, recC] = await Promise.all([getContainer(CONTAINERS.nodes), getContainer(TABLE_IMPORT_RECORD_CONTAINER)])
+      const recLabels = await recordingLabels(projectId)
       const existing = await labelNodes(projectId, headerLabel.id)
       const existingIds = new Set(existing.map((n) => n.id))
       const taken = new Set(existing.map((n) => n.name))
@@ -210,7 +218,7 @@ export async function POST(request: NextRequest) {
         // 新しく作らない（画面で選んだもの）：同じ名前の今あるノードにつなぐ。そのノードのプロパティは変えない
         if (h.reuseNodeId && existingIds.has(h.reuseNodeId)) {
           const { resource: node } = await retryThrottled(() => nodeC.item(h.reuseNodeId!, h.reuseNodeId!).read<GraphNode>())
-          if (node) {
+          if (node && recordsSources(node, recLabels)) {
             const next = addSourceDocName(node.sourceDocNames, h.file)
             if (next.length !== (node.sourceDocNames ?? []).length) await retryThrottled(() => nodeC.item(node.id, node.id).replace<GraphNode>({ ...node, sourceDocNames: next }))
           }
@@ -220,7 +228,7 @@ export async function POST(request: NextRequest) {
           continue
         }
         const name = headerNodeName(h.baseName, h.suffixValue, (n) => taken.has(n), !!headerLabel.codeName)
-        const node = newNode(projectId, name, headerLabel.id, h.properties ?? {}, actor, addSourceDocName([], h.file))
+        const node = newNode(projectId, name, headerLabel.id, h.properties ?? {}, actor, headerLabel.recordSources ? addSourceDocName([], h.file) : [])
         await retryThrottled(() => nodeC.items.create(node))
         taken.add(name)
         existingIds.add(node.id)
@@ -279,6 +287,7 @@ export async function POST(request: NextRequest) {
     if (action === "links") {
       const items: { startNodeId: string; endNodeId: string; sourceDocName: string }[] = Array.isArray(body.items) ? body.items : []
       const [nodeC, relC] = await Promise.all([getContainer(CONTAINERS.nodes), getContainer(CONTAINERS.relationships)])
+      const recLabels = await recordingLabels(projectId)
       const ids = [...new Set(items.flatMap((x) => [x.startNodeId, x.endNodeId]))]
       const { resources: nodes } = await nodeC.items
         .query<GraphNode>({
@@ -300,14 +309,17 @@ export async function POST(request: NextRequest) {
       let skipped = 0
       const now = new Date().toISOString()
       const jobs: (() => Promise<void>)[] = []
-      // 出典を足すノード（リレーションシップが既にあって作らなかったものも含め、この表に出てきたノードすべて）
+      // 出典を足すノード（リレーションシップが既にあって作らなかったものも含め、この表に出てきたノードのうち、
+      // ラベルの「出典を記録する」がオンのもの）
       const docsByNode = new Map<string, string[]>()
       for (const x of items) {
         const key = `${x.startNodeId}|${x.endNodeId}`
         const start = nodeById.get(x.startNodeId)
         const end = nodeById.get(x.endNodeId)
         if (!start || !end || !(x.sourceDocName ?? "").trim()) { skipped++; continue }
-        for (const id of [start.id, end.id]) docsByNode.set(id, [...(docsByNode.get(id) ?? []), x.sourceDocName.trim()])
+        for (const n of [start, end]) {
+          if (recordsSources(n, recLabels)) docsByNode.set(n.id, [...(docsByNode.get(n.id) ?? []), x.sourceDocName.trim()])
+        }
         if (seen.has(key)) { skipped++; continue }
         seen.add(key)
         const item: Relationship = {
@@ -347,6 +359,6 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "action が不正です" }, { status: 400 })
   } catch (error) {
     console.error("POST /api/table-imports/apply:", error)
-    return NextResponse.json({ error: "表の取り込みの登録に失敗しました" }, { status: 500 })
+    return NextResponse.json({ error: action === "check" ? "SO部品摘要表の抽出に失敗しました" : "SO部品摘要表の登録に失敗しました" }, { status: 500 })
   }
 }

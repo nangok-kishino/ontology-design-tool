@@ -14,7 +14,7 @@
 import { normalizeName } from "@/lib/normalize"
 import { extractGraph, type GraphContext } from "@/lib/llm-analysis"
 import type { GraphNode, Relationship } from "@/lib/graph-types"
-import type { RejectedCandidate } from "@/lib/llm-analysis-types"
+import { isPropertyProposal, type RejectedCandidate } from "@/lib/llm-analysis-types"
 import { sameDocName } from "@/lib/node-sources"
 
 export type EvalNodeRow = {
@@ -79,7 +79,9 @@ export async function evaluateGraphExtraction(text: string, sourceDocName: strin
   const shownNodes = ctx.nodes.filter((n) => !regNodeIds.has(n.id))
 
   const result = await extractGraph(text, { ...ctx, nodes: shownNodes, relationships: otherRels })
-  const cands = result.nodes
+  // 既存ノード・既存リレーションシップへのプロパティ設定の提案は、抽出したノード・リレーションシップとして数えない
+  const cands = result.nodes.filter((c) => !isPropertyProposal(c))
+  const extractedRels = result.relationships.filter((r) => !isPropertyProposal(r))
 
   // ── ノード：抽出したノード候補と、隠したノードを名前（正規化・別名）で突き合わせる ──
   const candToReg = new Map<string, string>()
@@ -119,7 +121,7 @@ export async function evaluateGraphExtraction(text: string, sourceDocName: strin
   }
   const regRelUsed = new Set<string>()
   const relRows: EvalRelRow[] = []
-  for (const r of result.relationships) {
+  for (const r of extractedRels) {
     const s = r.start.kind === "node" ? r.start.id : candToReg.get(r.start.id)
     const e = r.end.kind === "node" ? r.end.id : candToReg.get(r.end.id)
     const base = {
@@ -164,7 +166,7 @@ export async function evaluateGraphExtraction(text: string, sourceDocName: strin
         sameLabels: both.filter((r) => r.sameLabels).length,
       },
       relationships: {
-        registered: regRels.length, extracted: result.relationships.length,
+        registered: regRels.length, extracted: extractedRels.length,
         both: relRows.filter((r) => r.kind === "both").length,
         typeDiff: relRows.filter((r) => r.kind === "typeDiff").length,
       },

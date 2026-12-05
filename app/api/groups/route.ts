@@ -3,10 +3,11 @@ import { getContainer } from "@/lib/cosmos"
 import { checkProjectAccess } from "@/lib/project-access"
 import { groupsOf, nextOrder, sortGroups } from "@/lib/organize"
 import type { GroupTarget, OntologyGroup, Project } from "@/lib/types"
+import { CONTAINERS } from "@/lib/graph-types"
 
 // 整理用グループの CRUD。定義は Project ドキュメントに埋め込んで持つ。
 //   プロジェクトはアクセス確認で必ず読むため、専用コンテナを増やさずに済む。
-//   クラス用（classGroups）とリレーション用（relationGroups）は完全に別の一覧で、
+//   ラベル用（classGroups）とリレーションシップタイプ用（relationGroups）は完全に別の一覧で、
 //   名前が同じでも別のグループとして扱う。
 //   一覧全体を置き換える PUT が、名称変更・色変更・並び替え・削除をまとめて受ける。
 //   同時編集は後勝ちになる（グループは人が時々整理するだけの軽い操作のため許容する）。
@@ -24,16 +25,16 @@ async function saveGroups(project: Project, target: GroupTarget, groups: Ontolog
     ...(target === "class" ? { classGroups: groups } : { relationGroups: groups }),
     updatedAt: new Date().toISOString(),
   }
-  // リレーション側を保存した時点で旧フィールドの役目は終わる（JSON化で落ちる）
+  // リレーションシップタイプ側を保存した時点で旧フィールドの役目は終わる（JSON化で落ちる）
   if (target === "relation") updated.groups = undefined
   await container.item(project.id, project.id).replace(updated)
 }
 
-// 無くなったグループを指したままのクラス／リレーションから groupId を外す。
+// 無くなったグループを指したままのラベル／リレーションシップタイプから groupId を外す。
 // （外し忘れても表示側は未知の groupId を「未分類」として扱うため、あくまで後始末）
 async function clearRemovedRefs(projectId: string, target: GroupTarget, removedIds: string[]) {
   if (removedIds.length === 0) return
-  const container = await getContainer(target === "class" ? "classes" : "relations")
+  const container = await getContainer(target === "class" ? CONTAINERS.labels : CONTAINERS.relationshipTypes)
   const { resources } = await container.items
     .query<{ id: string }>({
       query: "SELECT c.id FROM c WHERE c.projectId = @projectId AND ARRAY_CONTAINS(@removed, c.groupId)",

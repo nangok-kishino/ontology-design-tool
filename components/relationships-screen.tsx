@@ -245,6 +245,8 @@ export function RelationshipsScreen({ active }: { active?: boolean }) {
   }
 
   // ─── まとめて削除 ───
+  // 選んだ中の確認「済」の件数（確認ダイアログで念を押すため）
+  const bulkDeleteConfirmedCount = targets.filter((r) => deriveGraphConfirmation(r.confirmations).confirmed).length
   const handleBulkDelete = async () => {
     setBulkDeleting(true)
     try {
@@ -555,6 +557,11 @@ export function RelationshipsScreen({ active }: { active?: boolean }) {
           <DialogHeader><DialogTitle>リレーションシップをまとめて削除</DialogTitle></DialogHeader>
           <div className="space-y-2 text-sm">
             <p>{targets.length}件のリレーションシップを削除します。この操作は取り消せません。</p>
+            {bulkDeleteConfirmedCount > 0 && (
+              <p className="font-medium text-destructive">
+                確認済みのものが {bulkDeleteConfirmedCount} 件含まれています。本当に削除しますか？
+              </p>
+            )}
             <p className="max-h-32 overflow-y-auto text-xs text-muted-foreground">
               {targets.map((r) => `${r.startNodeName} → ${r.relTypeName} → ${r.endNodeName}`).join("／")}
             </p>

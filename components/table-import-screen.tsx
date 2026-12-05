@@ -49,31 +49,35 @@ type CheckResult = {
   problems: string[]
   missingProps: { labelName: string; name: string; dataType: string }[]
   headerNames: string[]
-  headerNodes: { id: string; name: string }[]
+  // recordSources：そのノードのラベルの「出典を記録する」がオンか（オンのノードにだけ出典を足す）
+  headerNodes: { id: string; name: string; recordSources: boolean }[]
   records: { recordKey: string; nodeId: string }[]
-  details: { id: string; name: string; properties: Record<string, string> }[]
+  details: { id: string; name: string; properties: Record<string, string>; recordSources: boolean }[]
   // 始点・終点のラベルの、ノード名の制約（半角の英数字・記号だけ）
   codeName: CodeNameRules
+  // 始点・終点のラベルの「出典を記録する」（新しく作るノードに出典を足すか）
+  recordSources: { header: boolean; detail: boolean }
 }
 
 // new：新しく作る／registered：前の取り込みで作った（飛ばす）／reuse：新しく作らず、同じ名前の今あるノードにつなぐ
-type HeaderRow = PlannedHeader & { status: "new" | "registered" | "reuse"; name: string; reuseNodeId?: string }
+// recordSources：このノードに出典（ファイル名）を足すか
+type HeaderRow = PlannedHeader & { status: "new" | "registered" | "reuse"; name: string; reuseNodeId?: string; recordSources: boolean }
 
-// SO ノードの名前を決める。reuse に入っている行は、新しく作らずに同じ名前の今あるノードにつなぐ
+// SOノードの名前を決める。reuse に入っている行は、新しく作らずに同じ名前の今あるノードにつなぐ
 function resolveHeaders(plan: ImportPlan, check: CheckResult, reuse: Set<string>): HeaderRow[] {
   const recorded = new Set(check.records.map((r) => r.recordKey))
-  const byName = new Map(check.headerNodes.map((n) => [n.name, n.id]))
+  const byName = new Map(check.headerNodes.map((n) => [n.name, n]))
   const taken = new Set(check.headerNames)
   return plan.headers.map((h) => {
-    if (recorded.has(h.recordKey)) return { ...h, status: "registered", name: h.baseName }
-    const existingId = byName.get(h.baseName)
-    if (existingId && reuse.has(h.recordKey)) return { ...h, status: "reuse", name: h.baseName, reuseNodeId: existingId }
+    if (recorded.has(h.recordKey)) return { ...h, status: "registered", name: h.baseName, recordSources: false }
+    const existing = byName.get(h.baseName)
+    if (existing && reuse.has(h.recordKey)) return { ...h, status: "reuse", name: h.baseName, reuseNodeId: existing.id, recordSources: existing.recordSources }
     const name = headerNodeName(h.baseName, h.suffixValue, (n) => taken.has(n), check.codeName.header)
     taken.add(name)
-    return { ...h, status: "new", name }
+    return { ...h, status: "new", name, recordSources: check.recordSources.header }
   })
 }
-type DetailRow = PlannedDetail & { status: "new" | "updated" | "unchanged"; properties: Record<string, string> }
+type DetailRow = PlannedDetail & { status: "new" | "updated" | "unchanged"; properties: Record<string, string>; recordSources: boolean }
 
 type Preview = {
   plan: ImportPlan
@@ -264,7 +268,12 @@ export function TableImportScreen({ active }: { active?: boolean }) {
     const details: DetailRow[] = plan.details.map((d) => {
       const e = existing.get(d.name)
       const properties = detailProperties(d, s.detail, e?.properties)
-      return { ...d, properties, status: !e ? "new" : sameProperties(e.properties, properties) ? "unchanged" : "updated" }
+      return {
+        ...d,
+        properties,
+        status: !e ? "new" : sameProperties(e.properties, properties) ? "unchanged" : "updated",
+        recordSources: e ? e.recordSources : check.recordSources.detail,
+      }
     })
     return { plan, check, headers, details }
   }, [check, tables, undecided, chosenModels, exSheets, rowDups, rowChoice, reuse])
@@ -310,7 +319,7 @@ export function TableImportScreen({ active }: { active?: boolean }) {
       body: JSON.stringify({ projectId, models: chosenModels, action, ...extra }),
     })
     const json = await res.json()
-    if (!res.ok) throw new Error(json.error ?? "登録に失敗しました")
+    if (!res.ok) throw new Error(json.error ?? (action === "check" ? "抽出に失敗しました" : "登録に失敗しました"))
     return json
   }
 
@@ -338,7 +347,7 @@ export function TableImportScreen({ active }: { active?: boolean }) {
       setSkipLinks(new Set())
       setTab("headers")
     } catch (e) {
-      setError(e instanceof Error ? e.message : "抽出できませんでした")
+      setError(e instanceof Error ? e.message : "抽出に失敗しました")
     } finally {
       setBuilding(false)
     }
@@ -373,8 +382,8 @@ export function TableImportScreen({ active }: { active?: boolean }) {
       let createdHeaders = 0
       let reusedHeaders = 0
       for (let i = 0; i < p.headers.length; i += 100) {
-        setProgress(`${H} ノード ${Math.min(i + 100, p.headers.length)} / ${p.headers.length}`)
-        const items = p.headers.slice(i, i + 100).map(({ status, name, reuseNodeId, ...h }) => ({ ...h, ...(status === "reuse" ? { reuseNodeId } : {}) }))
+        setProgress(`${H}ノード ${Math.min(i + 100, p.headers.length)} / ${p.headers.length}`)
+        const items = p.headers.slice(i, i + 100).map(({ status, name, reuseNodeId, recordSources, ...h }) => ({ ...h, ...(status === "reuse" ? { reuseNodeId } : {}) }))
         const json = await postRetry("headers", { items })
         for (const r of json.results) {
           headerIds.set(r.recordKey, r.nodeId)
@@ -386,7 +395,7 @@ export function TableImportScreen({ active }: { active?: boolean }) {
       const detailCount = { created: 0, updated: 0 }
       const items = p.plan.details.map((d) => ({ name: d.name, variants: d.variants, expanded: d.expanded }))
       for (let i = 0; i < items.length; i += 200) {
-        setProgress(`${D} ノード ${Math.min(i + 200, items.length)} / ${items.length}`)
+        setProgress(`${D}ノード ${Math.min(i + 200, items.length)} / ${items.length}`)
         const json = await postRetry("details", { items: items.slice(i, i + 200) })
         for (const r of json.results) {
           detailIds.set(r.name, r.nodeId)
@@ -408,8 +417,8 @@ export function TableImportScreen({ active }: { active?: boolean }) {
         skippedLinks += json.skipped
       }
       setResult(
-        `登録しました。${H} ノード：新規 ${createdHeaders} 件（今あるノードに登録したもの ${reusedHeaders} 件、前の取り込みで登録済みのため登録しなかったもの ${p.headers.length - createdHeaders - reusedHeaders} 件）／` +
-        `${D} ノード：新規 ${detailCount.created} 件・今あるノードにプロパティの値を登録したもの ${detailCount.updated} 件／` +
+        `登録しました。${H}ノード：新規 ${createdHeaders} 件（今あるノードに登録したもの ${reusedHeaders} 件、前の取り込みで登録済みのため登録しなかったもの ${p.headers.length - createdHeaders - reusedHeaders} 件）／` +
+        `${D}ノード：新規 ${detailCount.created} 件・今あるノードにプロパティの値を登録したもの ${detailCount.updated} 件／` +
         `リレーションシップ：新規 ${createdLinks} 件（登録済みのため登録しなかったもの ${skippedLinks} 件）`,
       )
       setCheck(null)
@@ -432,7 +441,7 @@ export function TableImportScreen({ active }: { active?: boolean }) {
         {/* 機種 */}
         <Section title="1. 取り込む機種を選ぶ">
           <p className="mb-2 text-xs text-muted-foreground">
-            管理表番号の先頭{MODEL_PREFIX_LENGTH}文字で機種を見分けます。機種名は SO ノードのプロパティ「対象機種」に入ります。チェックを付けた機種の行だけを取り込みます。
+            管理表番号の先頭{MODEL_PREFIX_LENGTH}文字で機種を見分けます。機種名はSOノードのプロパティ「対象機種」に入ります。チェックを付けた機種の行だけを取り込みます。
           </p>
           <table className="text-sm">
             <thead>
@@ -691,7 +700,7 @@ function PreviewView({
   const PAGE = 200
   const [query, setQuery] = useState("")
   const [page, setPage] = useState(0)
-  useEffect(() => setPage(0), [query, tab])
+  useEffect(() => setPage(0), [query, tab, reason])
   // 全角・半角の違い（ＴＯＰ と TOP など）を区別せずに探す
   const fold = (v: string) => v.normalize("NFKC").toLowerCase()
   const q = fold(query.trim())
@@ -707,7 +716,11 @@ function PreviewView({
     const hit = (vals: string[]) => !q || vals.some((v) => fold(v).includes(q))
     return plan.links.filter((l) => hit([headerByKey.get(l.headerKey)?.name ?? "", l.detailName]))
   }, [plan.links, headerByKey, q]) // eslint-disable-line react-hooks/exhaustive-deps
-  const total = tab === "headers" ? fHeaders.length : tab === "details" ? fDetails.length : tab === "links" ? fLinks.length : 0
+  const fSkipped = useMemo(() => {
+    const hit = (vals: string[]) => !q || vals.some((v) => fold(v).includes(q))
+    return shownSkipped.filter((s) => hit([s.at, s.summary]))
+  }, [shownSkipped, q]) // eslint-disable-line react-hooks/exhaustive-deps
+  const total = tab === "headers" ? fHeaders.length : tab === "details" ? fDetails.length : tab === "links" ? fLinks.length : tab === "skipped" ? fSkipped.length : 0
   const pageOf = <T,>(xs: T[]) => xs.slice(page * PAGE, (page + 1) * PAGE)
 
   // 登録する内容の列は色を付け、確認用の列（登録しない）と分ける。見出しは透けない色にする
@@ -738,7 +751,7 @@ function PreviewView({
         <div className="rounded-md border border-amber-400/60 bg-amber-50 p-3 text-sm dark:bg-amber-950/30">
           <div className="mb-1 font-medium">同じ名前の{draft.header.labelName}ノードが、プロジェクトに既にあるもの（{sameName.length} 件）</div>
           <div className="mb-2 text-xs text-muted-foreground">
-            そのままでは、名前に値を添えて新規に登録します。「今あるノードに登録する」を選ぶと、この行の{draft.detail.labelName}とのリレーションシップと出典を、今あるノードに登録します（この行のプロパティは登録しません）。
+            そのままでは、名前に値を添えて新規に登録します。「今あるノードに登録する」を選ぶと、この行の{draft.detail.labelName}とのリレーションシップ{check.recordSources.header ? "と出典" : ""}を、今あるノードに登録します（この行のプロパティは登録しません）。
           </div>
           <div className="space-y-1">
             {sameName.map((h) => (
@@ -770,7 +783,7 @@ function PreviewView({
           ["headers", `${draft.header.labelName}ノード`],
           ["details", `${draft.detail.labelName}ノード`],
           ["links", "リレーションシップ"],
-          ["skipped", "ノードにしない行"],
+          ["skipped", "登録しない行"],
           ["other", "対象外・そのほか"],
         ] as const).map(([id, label]) => (
           <button key={id} onClick={() => setTab(id)}
@@ -780,9 +793,10 @@ function PreviewView({
         ))}
       </div>
 
-      {(tab === "headers" || tab === "details" || tab === "links") && (
+      {(tab === "headers" || tab === "details" || tab === "links" || tab === "skipped") && (
         <div className="flex flex-wrap items-center gap-3">
-          <Input className="h-8 w-80" placeholder={tab === "links" ? "絞り込む（始点・終点のノード名）" : "絞り込む（ノード名・プロパティの値）"}
+          <Input className="h-8 w-80"
+            placeholder={tab === "links" ? "絞り込む（始点・終点のノード名）" : tab === "skipped" ? "絞り込む（場所・行の中身）" : "絞り込む（ノード名・プロパティの値）"}
             value={query} onChange={(e) => setQuery(e.target.value)} />
           <span className="text-xs tabular-nums text-muted-foreground">
             {total === 0 ? "該当なし" : `${(page * PAGE + 1).toLocaleString()}〜${Math.min(total, (page + 1) * PAGE).toLocaleString()} 件目 ／ ${total.toLocaleString()} 件`}
@@ -822,10 +836,10 @@ function PreviewView({
                     {headerProps.map((p) => (
                       <td key={p} className={cn(td, reg, propCell(p), h.status !== "new" && "text-muted-foreground line-through")}>{h.properties[p] ?? ""}</td>
                     ))}
-                    <td className={cn(td, reg, "whitespace-nowrap", h.status === "registered" && "text-muted-foreground line-through")}>{h.file}</td>
+                    <td className={cn(td, reg, "whitespace-nowrap", h.status === "registered" && "text-muted-foreground line-through")}>{h.status === "registered" || h.recordSources ? h.file : ""}</td>
                     <td className={cn(td, "min-w-48 border-l")}>
                       {h.status === "new" ? (h.name !== h.baseName ? "新規（同じ名前があるため、名前に値を添える）" : "新規")
-                        : h.status === "reuse" ? "今あるノードに登録（出典だけ登録する。プロパティは登録しない）"
+                        : h.status === "reuse" ? (h.recordSources ? "今あるノードに登録（出典だけ登録する。プロパティは登録しない）" : "今あるノードに登録（プロパティは登録しない）")
                         : "前の取り込みで登録済み（今回は登録しない）"}
                     </td>
                     <td className={cn(td, "whitespace-nowrap text-muted-foreground")}>{at(h)}</td>
@@ -872,9 +886,10 @@ function PreviewView({
                         {p === expansionProp ? (d.properties[p] === TRUE_VALUE ? "はい" : "いいえ") : d.properties[p] ?? ""}
                       </td>
                     ))}
-                    <td className={cn(td, reg, "whitespace-nowrap")}>{(detailSources.get(d.name) ?? []).map((x) => <div key={x}>{x}</div>)}</td>
+                    <td className={cn(td, reg, "whitespace-nowrap")}>{d.recordSources && (detailSources.get(d.name) ?? []).map((x) => <div key={x}>{x}</div>)}</td>
                     <td className={cn(td, "min-w-48 border-l")}>
-                      {noLink ? "登録しない（登録するリレーションシップがないため）" : d.status === "new" ? "新規" : d.status === "updated" ? "今あるノードに登録（プロパティの値と出典を登録する）" : "今あるノードに登録（同じ値が登録済みのため、出典だけ登録する）"}
+                      {noLink ? "登録しない（登録するリレーションシップがないため）" : d.status === "new" ? "新規" : d.status === "updated" ? (d.recordSources ? "今あるノードに登録（プロパティの値と出典を登録する）" : "今あるノードに登録（プロパティの値を登録する）")
+                        : d.recordSources ? "今あるノードに登録（同じ値が登録済みのため、出典だけ登録する）" : "今あるノードに登録（同じ値が登録済みのため、プロパティは登録しない）"}
                     </td>
                     <td className={cn(td, "whitespace-nowrap text-muted-foreground")}>{d.firstAt}</td>
                   </tr>
@@ -946,7 +961,7 @@ function PreviewView({
             <table className="w-full border-separate border-spacing-0">
               <thead className="sticky top-0 z-10"><tr><th className={cn(h2, plainHead)}>場所</th><th className={cn(h2, plainHead)}>行の中身</th></tr></thead>
               <tbody>
-                <Limited items={shownSkipped} render={(s, i) => (
+                <Limited items={pageOf(fSkipped)} render={(s, i) => (
                   <tr key={i}>
                     <td className={cn(td, "whitespace-nowrap")}>{s.at}</td>
                     <td className={cn(td, "text-muted-foreground")}>{s.summary}</td>

@@ -3,6 +3,7 @@ import { getContainer } from "@/lib/cosmos"
 import { getPrincipalName } from "@/lib/auth"
 import { isEmailAllowed, validateAllowedDomainsInput } from "@/lib/domain"
 import type { Project } from "@/lib/types"
+import { ensureCategoryLabel } from "@/lib/category-label-server"
 
 const CONTAINER = "projects"
 
@@ -41,6 +42,8 @@ export async function POST(request: NextRequest) {
     }
     const container = await getContainer(CONTAINER)
     const { resource } = await container.items.create(item)
+    // 予約ラベル「カテゴリ」を用意する（カテゴリノードを作れるように）
+    await ensureCategoryLabel(item.id, actor)
     return NextResponse.json(resource, { status: 201 })
   } catch (error) {
     console.error("POST /api/projects:", error)
