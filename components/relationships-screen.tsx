@@ -34,6 +34,7 @@ import {
 } from "lucide-react"
 import { useProject } from "@/app/project-context"
 import { useListOrder } from "@/components/use-list-order"
+import { ListPager, LIST_PAGE_SIZE } from "@/components/list-pager"
 
 const ALL = "__all__"
 const NO_SOURCE = "__none__"
@@ -187,6 +188,11 @@ export function RelationshipsScreen({ active }: { active?: boolean }) {
         ),
     )
   }, [relationships, typeFilter, sourceFilter, filterState, onlyMismatch, query, matchesSchema])
+
+  // 一覧はページ送り（全件を一度に描くと重いため）。絞り込み・まとめての選択は全件に効く
+  const [page, setPage] = useState(0)
+  useEffect(() => setPage(0), [typeFilter, sourceFilter, filterState, onlyMismatch, query, projectId])
+  const pageRows = useMemo(() => rows.slice(page * LIST_PAGE_SIZE, (page + 1) * LIST_PAGE_SIZE), [rows, page])
 
   const canReorder = filterState === "all" && !query && !onlyMismatch && typeFilter === ALL && sourceFilter === ALL
 
@@ -390,6 +396,7 @@ export function RelationshipsScreen({ active }: { active?: boolean }) {
             {!canReorder && (
               <span className="text-muted-foreground">（絞り込み中は並べ替えできません）</span>
             )}
+            <div className="ml-auto"><ListPager page={page} total={rows.length} onPage={setPage} /></div>
           </div>
 
           {checkedIds.size > 0 && (
@@ -448,7 +455,7 @@ export function RelationshipsScreen({ active }: { active?: boolean }) {
                         <TableHead className="w-8" />
                         <TableHead className="w-12 font-semibold text-foreground">確認</TableHead>
                         <TableHead className="w-10">
-                          <input type="checkbox" aria-label="表示中のリレーションシップをすべて選択"
+                          <input type="checkbox" aria-label="絞り込んだリレーションシップをすべて選択"
                             checked={rows.length > 0 && rows.every((r) => checkedIds.has(r.id))}
                             onChange={(e) => {
                               const next = new Set(checkedIds)
@@ -464,7 +471,7 @@ export function RelationshipsScreen({ active }: { active?: boolean }) {
                       </TableRow>
                     </TableHeader>
                     <TableBody>
-                      {rows.map((r) => {
+                      {pageRows.map((r) => {
                         const status = deriveGraphConfirmation(r.confirmations)
                         const ok = matchesSchema(r)
                         return (

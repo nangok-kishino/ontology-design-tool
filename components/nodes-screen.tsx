@@ -40,6 +40,7 @@ import {
 } from "lucide-react"
 import { useProject } from "@/app/project-context"
 import { useListOrder } from "@/components/use-list-order"
+import { ListPager, LIST_PAGE_SIZE } from "@/components/list-pager"
 
 const ALL = "__all__"
 const UNLABELED = "__none__"
@@ -208,6 +209,10 @@ export function NodesScreen({ initialSelectedLabelId, active }: {
     )
     return nameSort === "asc" ? sorted : sorted.reverse()
   }, [visible, nameSort])
+  // 一覧はページ送り（全件を一度に描くと重いため）。絞り込み・並べ替え・まとめての選択は全件に効く
+  const [page, setPage] = useState(0)
+  useEffect(() => setPage(0), [labelFilter, filterState, query, nameSort, projectId])
+  const pageRows = useMemo(() => rows.slice(page * LIST_PAGE_SIZE, (page + 1) * LIST_PAGE_SIZE), [rows, page])
   // 名前で並べ替えている間は、手動の並び替え（ドラッグ）はさせない
   const canReorder = filterState === "all" && !query && nameSort === "none"
 
@@ -654,6 +659,7 @@ export function NodesScreen({ initialSelectedLabelId, active }: {
                 {nameSort !== "none" ? "（ノード名で並べている間は並べ替えできません）" : "（絞り込み中は並べ替えできません）"}
               </span>
             )}
+            <div className="ml-auto"><ListPager page={page} total={rows.length} onPage={setPage} /></div>
           </div>
 
           {checkedIds.size > 0 && (
@@ -712,7 +718,7 @@ export function NodesScreen({ initialSelectedLabelId, active }: {
                         <TableHead className="w-8" />
                         <TableHead className="w-12 font-semibold text-foreground">確認</TableHead>
                         <TableHead className="w-10">
-                          <input type="checkbox" aria-label="表示中のノードをすべて選択"
+                          <input type="checkbox" aria-label="絞り込んだノードをすべて選択"
                             checked={rows.length > 0 && rows.every((n) => checkedIds.has(n.id))}
                             onChange={(e) => {
                               const next = new Set(checkedIds)
@@ -742,7 +748,7 @@ export function NodesScreen({ initialSelectedLabelId, active }: {
                       </TableRow>
                     </TableHeader>
                     <TableBody>
-                      {rows.map((n) => {
+                      {pageRows.map((n) => {
                         const status = deriveGraphConfirmation(n.confirmations)
                         return (
                           <DragRow key={n.id} id={n.id} label={n.name} enabled={canReorder}

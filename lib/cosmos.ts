@@ -36,3 +36,10 @@ export async function getContainer(containerId: string): Promise<Container> {
   g._cosmosVerifiedContainers.set(containerId, container)
   return container
 }
+
+// データベースが内部で使う項目（_rid・_self・_etag・_attachments・_ts）を外す。画面に返す一覧を軽くするため
+export function withoutSystemFields<T extends object>(item: T): T {
+  const { _rid, _self, _etag, _attachments, _ts, ...rest } = item as Record<string, unknown>
+  void _rid; void _self; void _etag; void _attachments; void _ts
+  return rest as T
+}

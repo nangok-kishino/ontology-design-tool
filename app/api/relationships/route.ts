@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server"
-import { getContainer } from "@/lib/cosmos"
+import { getContainer, withoutSystemFields } from "@/lib/cosmos"
 import { getPrincipalName } from "@/lib/auth"
 import { checkProjectAccess } from "@/lib/project-access"
 import {
@@ -27,7 +27,7 @@ export async function GET(request: NextRequest) {
       })
       .fetchAll()
 
-    let rows = resources
+    let rows = resources.map(withoutSystemFields)
     if (relTypeId) rows = rows.filter((r) => r.relTypeId === relTypeId)
     if (nodeId) rows = rows.filter((r) => r.startNodeId === nodeId || r.endNodeId === nodeId)
     return NextResponse.json(rows)

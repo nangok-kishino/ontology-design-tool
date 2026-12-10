@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server"
-import { getContainer } from "@/lib/cosmos"
+import { getContainer, withoutSystemFields } from "@/lib/cosmos"
 import { getPrincipalName } from "@/lib/auth"
 import { checkProjectAccess } from "@/lib/project-access"
 import { trimName, widthFoldName } from "@/lib/normalize"
@@ -31,7 +31,7 @@ export async function GET(request: NextRequest) {
       })
       .fetchAll()
 
-    let rows = resources
+    let rows = resources.map(withoutSystemFields)
     // 統合先（代表）を指定された場合は、その配下の統合済みノードだけを返す
     if (mergedInto) return NextResponse.json(rows.filter((n) => n.mergedInto === mergedInto))
     if (!includeMerged) rows = rows.filter((n) => n.status !== "merged")
