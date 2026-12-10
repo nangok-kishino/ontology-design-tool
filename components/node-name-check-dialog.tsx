@@ -52,6 +52,7 @@ function NodeChip({
   muted,
   disabled,
   showCheck,
+  onMakeCanonical,
 }: {
   node: GraphNode
   labelNames: string[]
@@ -59,6 +60,8 @@ function NodeChip({
   disabled?: boolean
   // 代表（＝チェック済みになる側）であることを示す
   showCheck?: boolean
+  // 束の中のカード：押すとそのカードを代表にする
+  onMakeCanonical?: () => void
 }) {
   const { attributes, listeners, setNodeRef, transform, isDragging } = useDraggable({
     id: node.id, disabled,
@@ -69,6 +72,8 @@ function NodeChip({
       {...(disabled ? {} : listeners)}
       {...attributes}
       style={{ transform: transform ? `translate(${transform.x}px, ${transform.y}px)` : undefined }}
+      onClick={onMakeCanonical}
+      title={onMakeCanonical ? "押すと代表にします" : undefined}
       className={cn(
         "flex select-none items-start gap-2 rounded-lg border px-3 py-2 text-sm transition-colors",
         disabled ? "cursor-default" : "cursor-grab hover:border-ring active:cursor-grabbing",
@@ -87,7 +92,11 @@ function NodeChip({
   )
 }
 
-function BundleCard({ bundle, labelNames }: { bundle: Bundle; labelNames: (n: GraphNode) => string[] }) {
+function BundleCard({ bundle, labelNames, onMakeCanonical }: {
+  bundle: Bundle
+  labelNames: (n: GraphNode) => string[]
+  onMakeCanonical: (childId: string) => void
+}) {
   const { setNodeRef, isOver } = useDroppable({ id: `grp:${bundle.canonical.id}` })
   const hasChildren = bundle.children.length > 0
   return (
@@ -102,7 +111,7 @@ function BundleCard({ bundle, labelNames }: { bundle: Bundle; labelNames: (n: Gr
       {hasChildren && (
         <div className="mt-2 space-y-1.5">
           {bundle.children.map((c) => (
-            <NodeChip key={c.id} node={c} labelNames={labelNames(c)} muted />
+            <NodeChip key={c.id} node={c} labelNames={labelNames(c)} muted onMakeCanonical={() => onMakeCanonical(c.id)} />
           ))}
         </div>
       )}
@@ -219,6 +228,16 @@ export function NodeNameCheckDialog({
     })
   }
 
+  // 束の中のカードを代表にする（それまでの代表は束の中の別名に回る）
+  const makeCanonical = (canonicalId: string, childId: string) => {
+    setBundles((prev) => prev.map((b) => {
+      if (b.canonical.id !== canonicalId) return b
+      const child = b.children.find((c) => c.id === childId)
+      if (!child) return b
+      return { canonical: child, children: [b.canonical, ...b.children.filter((c) => c.id !== childId)] }
+    }))
+  }
+
   // 束から外して単独に戻す
   const makeStandalone = (sourceId: string) => {
     const b = bundleOf(sourceId)
@@ -320,7 +339,7 @@ export function NodeNameCheckDialog({
 
         <p className="text-sm text-muted-foreground">
           同じものだと思うノードは、カードを重ねて束ねてください。束ねた先（チェックの付いたカード）が代表になり、
-          残りは代表の別名として統合されます。重ねていないものは「別物」としてそのまま確定します。
+          残りは代表の別名として統合されます。束の中のカードを押すと、そのカードが代表になります。重ねていないものは「別物」としてそのまま確定します。
           <strong className="font-medium text-foreground">自動では統合しません。</strong>
           ラベルが同じで、名前が全角・半角の違いだけのものを、あらかじめ束ねて出しています。
         </p>
@@ -364,7 +383,7 @@ export function NodeNameCheckDialog({
             {error && <p className="text-sm text-destructive">{error}</p>}
           </div>
         ) : (
-        <div className="flex-1 overflow-y-auto py-2">
+        <div className="flex-1 overflow-y-auto p-2">
           {loading ? (
             <div className="flex h-40 items-center justify-center text-muted-foreground">
               <Loader2 className="h-5 w-5 animate-spin" />
@@ -387,7 +406,7 @@ export function NodeNameCheckDialog({
               <div className="flex flex-wrap items-start gap-3">
                 {bundles.map((b) => (
                   <div key={b.canonical.id} className="w-60">
-                    <BundleCard bundle={b} labelNames={labelNames} />
+                    <BundleCard bundle={b} labelNames={labelNames} onMakeCanonical={(childId) => makeCanonical(b.canonical.id, childId)} />
                   </div>
                 ))}
               </div>

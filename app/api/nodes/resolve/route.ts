@@ -18,6 +18,8 @@ const RESOLUTIONS = CONTAINERS.nodeNameResolutions
 // 名寄せの「単一の出口」。すべての確定操作（人の承認結果）をここに集約する。
 //   action=confirm : 未チェック → チェック済み（重複なし／別物として確定）。nodeIds[] を一括処理。
 //   action=merge   : loserId を canonicalId に統合。loser は統合済みになり、辞書へ登録する。
+//   action=swap    : 確定した後で代表を入れ替える。統合済みの aliasId を代表にし、今の代表 canonicalId をその別名にする。
+//                    ラベル・プロパティ・出典・リレーションシップ・ほかの別名・確認の済／未は、そのまま新しい代表へ引き継ぐ（変わるのは代表の名前だけ）。
 //   action=unmerge : 統合の取り消し。統合済みノードを未チェックへ戻し、統合で足した辞書エントリを消し、
 //                    統合で代表へ付け替えたリレーションシップを元のノードへ戻す。
 //
@@ -162,6 +164,149 @@ export async function POST(request: NextRequest) {
       })
 
       return NextResponse.json({ merged: loserId, canonical: canonicalId, relinked: rels.length })
+    }
+
+    // --- swap: 代表の入れ替え ---
+    if (body.action === "swap") {
+      const aliasId: string = body.aliasId
+      const canonicalId: string = body.canonicalId
+      if (!aliasId || !canonicalId || aliasId === canonicalId) {
+        return NextResponse.json({ error: "aliasId と canonicalId（別々）が必要です" }, { status: 400 })
+      }
+      const alias = await readNode(aliasId)
+      const canonical = await readNode(canonicalId)
+      if (!alias || !canonical) return NextResponse.json({ error: "対象が見つかりません" }, { status: 404 })
+      if (alias.projectId !== projectId || canonical.projectId !== projectId) {
+        return NextResponse.json({ error: "プロジェクトが一致しません" }, { status: 400 })
+      }
+      if (alias.status !== "merged" || alias.mergedInto !== canonicalId) {
+        return NextResponse.json({ error: "この代表に統合された別名ではありません" }, { status: 400 })
+      }
+
+      // 今の代表に統合されている別名ノード（入れ替えるもの以外は、新しい代表に付け直す）
+      const { resources: children } = await nodes.items
+        .query<GraphNode>({
+          query: "SELECT * FROM c WHERE c.projectId = @p AND c.mergedInto = @c",
+          parameters: [{ name: "@p", value: projectId }, { name: "@c", value: canonicalId }],
+        })
+        .fetchAll()
+
+      // 今の代表が「自分の分」として持つ別名（統合で吸収した別名ノードの名前・別名を除いたもの）。
+      // 入れ替えた後に今の代表の統合を解除したとき、新しい代表から外すのはこの分だけにするため
+      const absorbed = new Set<string>()
+      for (const c of children) {
+        absorbed.add(c.name)
+        for (const a of c.aliases ?? []) absorbed.add(a)
+      }
+      const ownAliases = (canonical.aliases ?? []).filter((a) => !absorbed.has(a))
+
+      // リレーションシップ：今の代表に付いているものを、すべて新しい代表へ付け替える。
+      // 別名ノードから付け替えてきた分を除いたものを、今の代表の分として記録する（統合を解除したら今の代表へ戻す）
+      const relContainer = await getContainer(CONTAINERS.relationships)
+      const { resources: rels } = await relContainer.items
+        .query<Relationship>({
+          query: "SELECT * FROM c WHERE c.projectId = @p AND (c.startNodeId = @id OR c.endNodeId = @id)",
+          parameters: [{ name: "@p", value: projectId }, { name: "@id", value: canonicalId }],
+        })
+        .fetchAll()
+      const childRel = new Map<string, { start: boolean; end: boolean }>()
+      for (const c of children) {
+        for (const x of c.relinkedRelationships ?? []) {
+          const prev = childRel.get(x.id) ?? { start: false, end: false }
+          childRel.set(x.id, { start: prev.start || x.start, end: prev.end || x.end })
+        }
+      }
+      const canonicalRelinked: RelinkedRelationship[] = []
+      for (const r of rels) {
+        const c = childRel.get(r.id)
+        const start = r.startNodeId === canonicalId && !c?.start
+        const end = r.endNodeId === canonicalId && !c?.end
+        if (start || end) canonicalRelinked.push({ id: r.id, start, end })
+      }
+
+      // 新しい代表：今の代表の中身をそのまま引き継ぎ、名前だけを別名ノードのものにする
+      const newAliases = new Set<string>((canonical.aliases ?? []).filter((a) => a !== alias.name))
+      newAliases.add(canonical.name)
+      const newCanonical: GraphNode = {
+        ...alias,
+        labelIds: canonical.labelIds ?? [],
+        properties: canonical.properties ?? {},
+        ...(canonical.order !== undefined ? { order: canonical.order } : {}),
+        status: canonical.status,
+        aliases: Array.from(newAliases),
+        mergedInto: null,
+        relinkedRelationships: [],
+        sourceDocNames: canonical.sourceDocNames ?? [],
+        confirmations: canonical.confirmations ?? [],
+        updatedBy: actor,
+        updatedAt: nowIso,
+      }
+      await nodes.item(aliasId, aliasId).replace(newCanonical)
+      await nodes.item(canonicalId, canonicalId).replace({
+        ...canonical,
+        status: "merged",
+        mergedInto: aliasId,
+        aliases: ownAliases,
+        relinkedRelationships: canonicalRelinked,
+        updatedBy: actor,
+        updatedAt: nowIso,
+      })
+      for (const c of children) {
+        if (c.id === aliasId) continue
+        await nodes.item(c.id, c.id).replace({ ...c, mergedInto: aliasId, updatedBy: actor, updatedAt: nowIso })
+      }
+
+      for (const r of rels) {
+        await relContainer.item(r.id, r.id).replace({
+          ...r,
+          startNodeId: r.startNodeId === canonicalId ? aliasId : r.startNodeId,
+          startNodeName: r.startNodeId === canonicalId ? newCanonical.name : r.startNodeName,
+          startNodeLabelIds: r.startNodeId === canonicalId ? newCanonical.labelIds : r.startNodeLabelIds,
+          endNodeId: r.endNodeId === canonicalId ? aliasId : r.endNodeId,
+          endNodeName: r.endNodeId === canonicalId ? newCanonical.name : r.endNodeName,
+          endNodeLabelIds: r.endNodeId === canonicalId ? newCanonical.labelIds : r.endNodeLabelIds,
+          updatedBy: actor,
+          updatedAt: nowIso,
+        })
+      }
+
+      // 名寄せ辞書：今の代表を指していたものは新しい代表へ。新しい代表の名前の行は、今の代表の名前の行に置き換える
+      const { resources: entries } = await resolutions.items
+        .query<NodeNameResolution>({
+          query: "SELECT * FROM c WHERE c.projectId = @p AND c.canonicalNodeId = @c",
+          parameters: [{ name: "@p", value: projectId }, { name: "@c", value: canonicalId }],
+        })
+        .fetchAll()
+      let renamed = false
+      for (const r of entries) {
+        if (r.alias === alias.name && !renamed) {
+          renamed = true
+          await resolutions.item(r.id, r.id).replace({
+            ...r, alias: canonical.name, normalizedAlias: widthFoldName(canonical.name), canonicalNodeId: aliasId,
+            approvedBy: actor, approvedAt: nowIso,
+          })
+        } else if (r.alias === alias.name) {
+          await resolutions.item(r.id, r.id).delete()
+        } else {
+          await resolutions.item(r.id, r.id).replace({ ...r, canonicalNodeId: aliasId })
+        }
+      }
+      if (!renamed) {
+        const record: NodeNameResolution = {
+          id: crypto.randomUUID(),
+          projectId,
+          labelId: (newCanonical.labelIds ?? [])[0] ?? null,
+          alias: canonical.name,
+          normalizedAlias: widthFoldName(canonical.name),
+          canonicalNodeId: aliasId,
+          method: "manual",
+          approvedBy: actor,
+          approvedAt: nowIso,
+        }
+        await resolutions.items.create(record)
+      }
+
+      return NextResponse.json({ canonical: aliasId, merged: canonicalId, relinked: rels.length })
     }
 
     // --- unmerge: 統合の取り消し ---

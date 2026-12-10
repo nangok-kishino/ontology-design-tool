@@ -36,8 +36,7 @@ import { impliedLabels, missingLabels } from "@/lib/label-implied"
 import { LabelChip, LabelChips } from "@/components/label-chip"
 import {
   ArrowDown, ArrowUp, ArrowUpDown, CheckCircle2, FileText, Loader2, Lock, Merge, Plus, Search, Tags,
-  SlidersHorizontal, Trash2, Undo2, X,
-} from "lucide-react"
+  SlidersHorizontal, Trash2, Undo2, X, ArrowLeftRight } from "lucide-react"
 import { useProject } from "@/app/project-context"
 import { useListOrder } from "@/components/use-list-order"
 import { ListPager, LIST_PAGE_SIZE } from "@/components/list-pager"
@@ -117,6 +116,10 @@ export function NodesScreen({ initialSelectedLabelId, active }: {
   // 名寄せ
   const [showNameCheck, setShowNameCheck] = useState(false)
   const [unmergingId, setUnmergingId] = useState<string | null>(null)
+  // 確定した後の代表の入れ替え（別名を代表にする）。確認してから行う
+  const [swapTarget, setSwapTarget] = useState<GraphNode | null>(null)
+  const [swapping, setSwapping] = useState(false)
+  const [swapError, setSwapError] = useState<string | null>(null)
 
   const selected = useMemo(() => nodes.find((n) => n.id === selectedId) ?? null, [nodes, selectedId])
   const labelById = useMemo(() => new Map(labels.map((l) => [l.id, l])), [labels])
@@ -455,6 +458,31 @@ export function NodesScreen({ initialSelectedLabelId, active }: {
       fetchAll()
     } finally {
       setUnmergingId(null)
+    }
+  }
+
+  const handleSwap = async () => {
+    if (!projectId || !selected || !swapTarget) return
+    setSwapping(true)
+    setSwapError(null)
+    try {
+      const res = await fetch("/api/nodes/resolve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ projectId, action: "swap", aliasId: swapTarget.id, canonicalId: selected.id }),
+      })
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}))
+        setSwapError(err.error ?? "代表の入れ替えに失敗しました")
+        return
+      }
+      // 新しい代表を開き直す
+      const newId = swapTarget.id
+      setSwapTarget(null)
+      await fetchAll()
+      setSelectedId(newId)
+    } finally {
+      setSwapping(false)
     }
   }
 
@@ -871,6 +899,10 @@ export function NodesScreen({ initialSelectedLabelId, active }: {
                         className="flex items-center gap-2 rounded-md border border-border px-2.5 py-1.5 text-sm">
                         <span className="min-w-0 flex-1 truncate text-foreground">{m.name}</span>
                         <Button variant="ghost" size="sm" className="h-7 shrink-0 gap-1 text-xs"
+                          onClick={() => { setSwapError(null); setSwapTarget(m) }} disabled={unmergingId === m.id}>
+                          <ArrowLeftRight className="h-3 w-3" />代表にする
+                        </Button>
+                        <Button variant="ghost" size="sm" className="h-7 shrink-0 gap-1 text-xs"
                           onClick={() => handleUnmerge(m.id)} disabled={unmergingId === m.id}>
                           {unmergingId === m.id
                             ? <Loader2 className="h-3 w-3 animate-spin" />
@@ -881,8 +913,8 @@ export function NodesScreen({ initialSelectedLabelId, active }: {
                     ))}
                   </div>
                   <p className="text-xs text-muted-foreground">
-                    名寄せで統合した別名です。解除すると未チェックのノードとして戻り、
-                    統合のときに代表へ付け替えたリレーションシップも元のノードへ戻ります。
+                    名寄せで統合した別名です。「代表にする」を押すと、その別名が代表になり、今の代表は別名に回ります。
+                    解除すると未チェックのノードとして戻り、統合のときに代表へ付け替えたリレーションシップも元のノードへ戻ります。
                   </p>
                 </section>
               )}
@@ -962,6 +994,24 @@ export function NodesScreen({ initialSelectedLabelId, active }: {
             <Button variant="outline" onClick={() => setShowDelete(false)} disabled={deleting}>キャンセル</Button>
             <Button variant="destructive" onClick={handleDelete} disabled={deleting}>
               {deleting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}削除
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* 代表の入れ替え */}
+      <Dialog open={!!swapTarget} onOpenChange={(o) => { if (!o && !swapping) setSwapTarget(null) }}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader><DialogTitle>代表を入れ替えます</DialogTitle></DialogHeader>
+          <p className="text-sm">「{swapTarget?.name}」を代表にし、「{selected?.name}」を別名にします。</p>
+          <p className="text-xs text-muted-foreground">
+            ラベル・プロパティ・出典・リレーションシップ・ほかの別名・確認の済／未は、そのまま新しい代表に引き継ぎます。変わるのは代表の名前だけです。
+          </p>
+          {swapError && <p className="text-sm text-destructive">{swapError}</p>}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setSwapTarget(null)} disabled={swapping}>キャンセル</Button>
+            <Button onClick={handleSwap} disabled={swapping}>
+              {swapping && <Loader2 className="h-3.5 w-3.5 animate-spin" />}入れ替える
             </Button>
           </DialogFooter>
         </DialogContent>
