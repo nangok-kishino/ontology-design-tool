@@ -23,8 +23,10 @@ export function throwIfAborted(signal?: AbortSignal) {
 
 // JSON スキーマで形を決めて答えさせる（構造化出力）。長い出力になりうるのでストリームで受ける。
 // signal が中断されたら、LLM の呼び出しをその場で打ち切る（AnalysisAbortedError を投げる）。
+// effort は既定で high。短い文を大量に読むもの（SO仕様の読み取りなど）は、呼ぶ側で下げる。
 export async function callStructured<T>(
   system: string, user: string, schema: Record<string, unknown>, signal?: AbortSignal,
+  effort: "low" | "medium" | "high" = "high",
 ): Promise<T> {
   throwIfAborted(signal)
   const client = new Anthropic()
@@ -33,7 +35,7 @@ export async function callStructured<T>(
     const stream = client.messages.stream({
       model: LLM_ANALYSIS_MODEL,
       max_tokens: 64000,
-      output_config: { effort: "high", format: { type: "json_schema", schema } },
+      output_config: { effort, format: { type: "json_schema", schema } },
       system,
       messages: [{ role: "user", content: user }],
     }, { signal })

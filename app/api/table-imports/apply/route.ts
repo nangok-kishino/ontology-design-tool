@@ -29,6 +29,23 @@ import {
 } from "@/lib/table-import"
 import { cleanModels, labelMarkers, labelRulesDocId, partLabels, soPartsSetting, type LabelRulesDoc } from "@/lib/so-parts-import"
 import { syncNodeCopies } from "@/lib/relationship-copies"
+import {
+  SPEC_LABEL_NAME,
+  SPEC_REL_TYPE_NAME,
+  matchSpecs,
+  needsLlm,
+  specKey,
+  specNodeIndex,
+  stripSpecSuffix,
+  type SpecNode,
+  type SpecRead,
+  type SpecTextResult,
+} from "@/lib/so-spec-import"
+import { readSpecsByLlm } from "@/lib/so-spec-llm"
+import type { NodeNameResolution } from "@/lib/graph-types"
+
+// SO仕様の読み取り（LLM）に時間がかかるため
+export const maxDuration = 300
 
 // SO部品摘要表の取り込みの登録。画面が取り込み案を小分けにして順に送ってくる。
 //   check   … 登録の前に、ラベル・リレーションシップタイプ・プロパティ定義の有無と、既に登録済みのものを返す
@@ -36,7 +53,9 @@ import { syncNodeCopies } from "@/lib/relationship-copies"
 //   headers … 始点ノード（例：SO）を作る。同じ行から作ったものは「登録済み」として飛ばす
 //   details … 終点ノード（例：品番）を作る。既にあれば、書き方の並びと展開の印だけを足す。
 //             部品名から求めたラベル（品番ノードに付けるラベルの一覧）も付ける。既にあるノードには、足りないラベルだけを足す
-//   links   … リレーションシップを作る。同じ組み合わせが既にあれば飛ばす
+//   links   … リレーションシップを作る。同じ組み合わせが既にあれば飛ばす（kind が "spec" なら「AはBを仕様に持つ」）
+//   specRead  … SO の品目名から SO仕様を読み取る（照らし合わせ → 残りを LLM）。DB には書かない
+//   specNodes … SO仕様ノードを作る。同じ名前・別名のノードが既にあれば、それを使う。名前を直した行の元の言葉は別名に入れる
 // 名前が同じものを同じものとして扱うのは、終点ノード（品目番号のように、名前で1つに決まるもの）だけ。
 // 推測で同じものとみなすこと（正規化した名前での照合など）はしない。
 
@@ -47,6 +66,10 @@ type Schema = {
   relType?: RelationshipType
   problems: string[]
   missingProps: { labelName: string; labelId: string; name: string; dataType: string }[]
+  // SO仕様（ラベル・リレーションシップタイプ）。揃っていなければ specProblems に理由を入れる（SO・品番の登録は止めない）
+  specLabel?: Label
+  specRelType?: RelationshipType
+  specProblems: string[]
 }
 
 async function loadSchema(projectId: string, s: TableImportSettingBody): Promise<Schema> {
@@ -89,7 +112,26 @@ async function loadSchema(projectId: string, s: TableImportSettingBody): Promise
     ...s.detail.properties.map((p) => ({ name: p.property, dataType: p.dataType })),
     ...(s.detail.expansion ? [{ name: s.detail.expansion.property, dataType: "真偽値" }] : []),
   ])
-  return { labels, headerLabel, detailLabel, relType, problems, missingProps }
+  const specLabel = labels.find((l) => l.name === SPEC_LABEL_NAME)
+  const specRelType = types.find((t) => t.name === SPEC_REL_TYPE_NAME)
+  const specProblems: string[] = []
+  if (!specLabel) specProblems.push(`ラベル「${SPEC_LABEL_NAME}」がありません。ラベルの画面で登録してください`)
+  if (!specRelType) specProblems.push(`リレーションシップタイプ「${SPEC_REL_TYPE_NAME}」がありません。リレーションシップタイプの画面で登録してください`)
+  else if (headerLabel && specLabel && !relTypeAllows(specRelType, [headerLabel.id], [specLabel.id])) {
+    specProblems.push(`リレーションシップタイプ「${SPEC_REL_TYPE_NAME}」に、「${headerLabel.name}」→「${specLabel.name}」のラベルペアがありません`)
+  }
+  return { labels, headerLabel, detailLabel, relType, problems, missingProps, specLabel, specRelType, specProblems }
+}
+
+async function specNodes(projectId: string, labelId: string): Promise<(SpecNode & { labelIds: string[] })[]> {
+  const container = await getContainer(CONTAINERS.nodes)
+  const { resources } = await container.items
+    .query<Pick<GraphNode, "id" | "name" | "aliases" | "labelIds" | "status">>({
+      query: "SELECT c.id, c.name, c.aliases, c.labelIds, c.status FROM c WHERE c.projectId = @p AND ARRAY_CONTAINS(c.labelIds, @l)",
+      parameters: [{ name: "@p", value: projectId }, { name: "@l", value: labelId }],
+    })
+    .fetchAll()
+  return resources.filter((n) => n.status !== "merged").map((n) => ({ id: n.id, name: n.name, aliases: n.aliases ?? [], labelIds: n.labelIds ?? [] }))
 }
 
 async function labelNodes(projectId: string, labelId: string) {
@@ -149,7 +191,21 @@ export async function POST(request: NextRequest) {
       const headerIds = new Set(headers.map((n) => n.id))
       // ノードに出典を足すかどうか（ラベルの「出典を記録する」がオンのノードだけ）。画面の表示に使う
       const recLabels = await recordingLabels(projectId)
+      // SO仕様：登録済みのノード（名前・別名）と、登録済みの「AはBを仕様に持つ」
+      const spec = { problems: schema.specProblems, nodes: [] as SpecNode[], links: [] as { startNodeId: string; endNodeId: string }[] }
+      if (schema.specProblems.length === 0) {
+        spec.nodes = (await specNodes(projectId, schema.specLabel!.id)).map(({ id, name, aliases }) => ({ id, name, aliases }))
+        const relC = await getContainer(CONTAINERS.relationships)
+        const { resources: rels } = await relC.items
+          .query<{ startNodeId: string; endNodeId: string }>({
+            query: "SELECT c.startNodeId, c.endNodeId FROM c WHERE c.projectId = @p AND c.relTypeId = @t",
+            parameters: [{ name: "@p", value: projectId }, { name: "@t", value: schema.specRelType!.id }],
+          })
+          .fetchAll()
+        spec.links = rels
+      }
       return NextResponse.json({
+        spec,
         problems: schema.problems,
         missingProps: schema.missingProps,
         headerNames: headers.map((n) => n.name),
@@ -162,6 +218,98 @@ export async function POST(request: NextRequest) {
         // 始点・終点のラベルの「出典を記録する」。新しく作るノードに出典を足すかどうか
         recordSources: { header: !!schema.headerLabel?.recordSources, detail: !!schema.detailLabel?.recordSources },
       })
+    }
+
+    if (action === "specRead") {
+      if (schema.specProblems.length > 0) return NextResponse.json({ error: schema.specProblems.join("\n") }, { status: 400 })
+      const texts: string[] = (Array.isArray(body.texts) ? body.texts : []).filter((t: unknown): t is string => typeof t === "string" && !!t.trim()).slice(0, 100)
+      const nodes = await specNodes(projectId, schema.specLabel!.id)
+      const index = specNodeIndex(nodes)
+      const modelWords = cleanModels(body.models).flatMap((m) => [m.model, ...m.aliases.split("／")])
+      // 1) 照らし合わせ
+      const matched = texts.map((text) => ({ text, ...matchSpecs(text, nodes) }))
+      // 2) 残りに SO仕様になりうる文字があるものだけ、LLM で読む
+      const toLlm = matched.filter((m) => needsLlm(m.rest, modelWords))
+      const examples = [...new Set(nodes.flatMap((n) => [n.name, ...n.aliases]))].slice(0, 300)
+      const llm = await readSpecsByLlm(toLlm.map((m) => ({ text: m.text, known: m.reads.map((r) => r.word) })), examples)
+      const llmByText = new Map(toLlm.map((m, i) => [m.text, llm[i]]))
+      const results: SpecTextResult[] = matched.map((m) => {
+        const reads: SpecRead[] = [...m.reads]
+        const got = llmByText.get(m.text)
+        for (const w of got?.words ?? []) {
+          // LLM が読んだ言葉も、登録済みの名前・別名と同じならそのノードの名前にする
+          const hit = index.get(specKey(stripSpecSuffix(w)))
+          const name = hit ? hit.node.name : stripSpecSuffix(w)
+          if (!reads.some((r) => specKey(r.name) === specKey(name))) reads.push({ word: w, name, method: "llm" })
+        }
+        return { text: m.text, reads, rejected: got?.rejected ?? [] }
+      })
+      return NextResponse.json({ results })
+    }
+
+    if (action === "specNodes") {
+      if (schema.specProblems.length > 0) return NextResponse.json({ error: schema.specProblems.join("\n") }, { status: 400 })
+      const specLabel = schema.specLabel!
+      const items: { key: string; name: string; aliases: string[] }[] = Array.isArray(body.items) ? body.items : []
+      const [nodeC, resC] = await Promise.all([getContainer(CONTAINERS.nodes), getContainer(CONTAINERS.nodeNameResolutions)])
+      const nodes = await specNodes(projectId, specLabel.id)
+      // 名前・別名 → ノード（作ったもの・別名を足したものも、その場で反映する）
+      const index = new Map<string, string>()
+      const byId = new Map<string, SpecNode & { labelIds: string[] }>()
+      const put = (n: SpecNode & { labelIds: string[] }) => {
+        byId.set(n.id, n)
+        for (const k of [n.name, ...n.aliases].map(specKey)) if (k && !index.has(k)) index.set(k, n.id)
+      }
+      nodes.forEach(put)
+      const results: { key: string; nodeId: string; created: boolean; addedAliases: number }[] = []
+      const now = new Date().toISOString()
+      // 名前の重なりを見ながら決めるので、1件ずつ順に作る
+      for (const item of items) {
+        const name = (item.name ?? "").trim()
+        if (!name) continue
+        let nodeId = index.get(specKey(name))
+        let created = false
+        if (!nodeId) {
+          const node = newNode(projectId, name, specLabel.id, {}, actor, [])
+          await retryThrottled(() => nodeC.items.create(node))
+          put({ id: node.id, name: node.name, aliases: [], labelIds: node.labelIds })
+          nodeId = node.id
+          created = true
+        }
+        const target = byId.get(nodeId)!
+        // 名前を直した行の元の言葉を、別名に入れる。ほかの SO仕様ノードの名前・別名になっているものは入れない
+        const add = [...new Set((Array.isArray(item.aliases) ? item.aliases : []).map((a) => (a ?? "").trim()).filter(Boolean))]
+          .filter((a) => {
+            const k = specKey(a)
+            const owner = index.get(k)
+            return k !== specKey(target.name) && !target.aliases.some((x) => specKey(x) === k) && (!owner || owner === nodeId)
+          })
+        if (add.length > 0) {
+          const { resource: node } = await retryThrottled(() => nodeC.item(nodeId!, nodeId!).read<GraphNode>())
+          if (node) {
+            const aliases = [...(node.aliases ?? []), ...add]
+            await retryThrottled(() => nodeC.item(node.id, node.id).replace<GraphNode>({ ...node, aliases, updatedBy: actor, updatedAt: now }))
+            put({ ...target, aliases })
+            // 名寄せの記録（名寄せ画面で統合したときと同じく、登録した人・日時を残す）
+            for (const alias of add) {
+              const record: NodeNameResolution = {
+                id: crypto.randomUUID(),
+                projectId,
+                labelId: specLabel.id,
+                alias,
+                normalizedAlias: widthFoldName(alias),
+                canonicalNodeId: node.id,
+                method: "manual",
+                approvedBy: actor,
+                approvedAt: now,
+              }
+              await retryThrottled(() => resC.items.create(record))
+            }
+          }
+        }
+        results.push({ key: item.key, nodeId, created, addedAliases: add.length })
+      }
+      return NextResponse.json({ results })
     }
 
     if (schema.problems.length > 0) return NextResponse.json({ error: schema.problems.join("\n") }, { status: 400 })
@@ -306,6 +454,10 @@ export async function POST(request: NextRequest) {
     }
 
     if (action === "links") {
+      // kind が "spec" なら「AはBを仕様に持つ」（SO → SO仕様）
+      const spec = body.kind === "spec"
+      if (spec && schema.specProblems.length > 0) return NextResponse.json({ error: schema.specProblems.join("\n") }, { status: 400 })
+      const linkType = spec ? schema.specRelType! : relType
       const items: { startNodeId: string; endNodeId: string; sourceDocName: string }[] = Array.isArray(body.items) ? body.items : []
       const [nodeC, relC] = await Promise.all([getContainer(CONTAINERS.nodes), getContainer(CONTAINERS.relationships)])
       const recLabels = await recordingLabels(projectId)
@@ -322,7 +474,7 @@ export async function POST(request: NextRequest) {
         .query<Pick<Relationship, "startNodeId" | "endNodeId">>({
           query:
             "SELECT c.startNodeId, c.endNodeId FROM c WHERE c.projectId = @p AND c.relTypeId = @t AND ARRAY_CONTAINS(@s, c.startNodeId)",
-          parameters: [{ name: "@p", value: projectId }, { name: "@t", value: relType.id }, { name: "@s", value: starts }],
+          parameters: [{ name: "@p", value: projectId }, { name: "@t", value: linkType.id }, { name: "@s", value: starts }],
         })
         .fetchAll()
       const seen = new Set(existing.map((r) => `${r.startNodeId}|${r.endNodeId}`))
@@ -347,11 +499,11 @@ export async function POST(request: NextRequest) {
           id: crypto.randomUUID(),
           projectId,
           startNodeId: start.id,
-          relTypeId: relType.id,
+          relTypeId: linkType.id,
           endNodeId: end.id,
           startNodeName: start.name,
           startNodeLabelIds: start.labelIds ?? [],
-          relTypeName: relType.name,
+          relTypeName: linkType.name,
           endNodeName: end.name,
           endNodeLabelIds: end.labelIds ?? [],
           conditionSets: [],
@@ -380,6 +532,9 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "action が不正です" }, { status: 400 })
   } catch (error) {
     console.error("POST /api/table-imports/apply:", error)
-    return NextResponse.json({ error: action === "check" ? "SO部品摘要表の抽出に失敗しました" : "SO部品摘要表の登録に失敗しました" }, { status: 500 })
+    const message = action === "check" ? "SO部品摘要表の抽出に失敗しました"
+      : action === "specRead" ? "SO仕様の読み取りに失敗しました"
+      : "SO部品摘要表の登録に失敗しました"
+    return NextResponse.json({ error: message }, { status: 500 })
   }
 }

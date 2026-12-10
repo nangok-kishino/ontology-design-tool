@@ -6,16 +6,30 @@
 //   3) エクセルを選ぶ。抽出する
 //   4) 抽出結果を確かめる。重複（シートの重複・行の重複）があれば、どれを残すかを選ぶ（取り込むたびに選ぶ。保存しない）。
 //      登録しないノードはチェックを外す。一番下の「登録する」で登録する
+//      SO の品目名から SO仕様も読み取り（lib/so-spec-import.ts）、「SO仕様ノード」「リレーションシップ（仕様）」のタブに出す。
+//      SO仕様ノードの名前は登録の前に直せる。直した行は、元の言葉をそのノードの別名に入れる
 // 読み方は lib/so-parts-import.ts に固定してある。組み立ては lib/table-import.ts。
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
-import { AlertTriangle, FileSpreadsheet, Loader2, Plus, Save, X } from "lucide-react"
+import { AlertTriangle, FileSpreadsheet, Loader2, Plus, RotateCw, Save, X } from "lucide-react"
 import { Button, buttonVariants } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { TopBar } from "@/components/top-bar"
 import { cn } from "@/lib/utils"
 import { useProject } from "@/app/project-context"
 import { readXlsx } from "@/lib/xlsx-read"
+import { runWithConcurrency } from "@/lib/concurrency"
+import {
+  SPEC_LABEL_NAME,
+  SPEC_METHOD_LABEL,
+  SPEC_REL_TYPE_NAME,
+  SPEC_SOURCE_PROPERTY,
+  specKey,
+  specNodeIndex,
+  type SpecMethod,
+  type SpecNode,
+  type SpecTextResult,
+} from "@/lib/so-spec-import"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { LabelChip, LabelChips } from "@/components/label-chip"
 import { sortByOrder } from "@/lib/organize"
@@ -55,6 +69,8 @@ import {
 } from "@/lib/so-parts-import"
 
 type CheckResult = {
+  // SO仕様：読み取れない理由（ラベル・リレーションシップタイプの欠け）、登録済みのノードと「AはBを仕様に持つ」
+  spec: { problems: string[]; nodes: SpecNode[]; links: { startNodeId: string; endNodeId: string }[] }
   problems: string[]
   missingProps: { labelName: string; name: string; dataType: string }[]
   headerNames: string[]
@@ -105,6 +121,30 @@ type Preview = {
   headers: HeaderRow[]
   details: DetailRow[]
 }
+
+// SO仕様ノードの行。key は登録する名前の照合キー（名前が空の行は、元のキーの前に \u0000 を付けたもの）
+//   baseKeys：この行にまとまった、読み取ったときの名前のキー（名前を直すと、これらをまとめて直す）
+//   aliases：名前を直した行の、元の言葉（読み取ったときの名前）。登録するときに別名に入れる
+type SpecNodeRow = {
+  key: string
+  name: string
+  input: string
+  baseKeys: string[]
+  words: string[]
+  methods: SpecMethod[]
+  status: "new" | "existing"
+  nodeId?: string
+  aliases: string[]
+  soCount: number
+  firstText: string
+  firstAt: string
+  empty: boolean
+}
+// registered：前の取り込みで登録済みのリレーションシップ（同じ SO から同じ SO仕様ノードへ）
+type SpecLinkRow = { headerKey: string; nodeKey: string; method: SpecMethod; registered: boolean; sourceDocName: string; at: string }
+type SpecView = { nodes: SpecNodeRow[]; links: SpecLinkRow[]; rejected: { text: string; words: string[] }[] }
+type SpecToRegister = { nodes: SpecNodeRow[]; links: SpecLinkRow[]; noLink: Set<string>; newNodes: number }
+const specLinkKey = (l: { headerKey: string; nodeKey: string }) => `${l.headerKey}\u0001${l.nodeKey}`
 
 const LIST_LIMIT = 500
 
@@ -194,13 +234,31 @@ export function TableImportScreen({ active }: { active?: boolean }) {
   const [progress, setProgress] = useState("")
   const [result, setResult] = useState<string>("")
   const [error, setError] = useState("")
-  const [tab, setTab] = useState<"headers" | "details" | "links" | "skipped" | "other">("headers")
+  const [tab, setTab] = useState<Tab>("headers")
   // 新しく作らず、同じ名前の今あるノードにつなぐ行（記録の鍵）。抽出し直しても選んだままにする
   const [reuse, setReuse] = useState<Set<string>>(new Set())
   // 一覧で「登録する」のチェックを外したもの（SO は記録の鍵、品番は名前）
   const [skipHeaders, setSkipHeaders] = useState<Set<string>>(new Set())
   const [skipDetails, setSkipDetails] = useState<Set<string>>(new Set())
   const [skipLinks, setSkipLinks] = useState<Set<string>>(new Set())
+  // SO仕様：品目名ごとの読み取り結果、読み取りの進み具合・失敗、直した名前（読み取ったときの名前のキー → 直した名前）、チェックを外したもの
+  const [specReads, setSpecReads] = useState<Record<string, SpecTextResult>>({})
+  const [specReading, setSpecReading] = useState<{ done: number; total: number } | null>(null)
+  const [specError, setSpecError] = useState("")
+  const [specRenames, setSpecRenames] = useState<Record<string, string>>({})
+  const [skipSpecNodes, setSkipSpecNodes] = useState<Set<string>>(new Set())
+  const [skipSpecLinks, setSkipSpecLinks] = useState<Set<string>>(new Set())
+  // 読み取りを頼んだ品目名（同じものを二度頼まない）
+  const specRequested = useRef<Set<string>>(new Set())
+  const resetSpec = () => {
+    specRequested.current = new Set()
+    setSpecReads({})
+    setSpecReading(null)
+    setSpecError("")
+    setSpecRenames({})
+    setSkipSpecNodes(new Set())
+    setSkipSpecLinks(new Set())
+  }
 
   const load = useCallback(async () => {
     if (!projectId) return
@@ -236,6 +294,7 @@ export function TableImportScreen({ active }: { active?: boolean }) {
     setSheetChoice({})
     setRowChoice({})
     setReuse(new Set())
+    resetSpec()
   }, [projectId])
 
   const trimmedModels = models.map((m) => ({ prefix: m.prefix.trim(), model: m.model.trim(), aliases: m.aliases.trim(), labelMarker: m.labelMarker.trim() }))
@@ -372,6 +431,71 @@ export function TableImportScreen({ active }: { active?: boolean }) {
     return { headers, details, links, noLink, writtenHeaders: headers.filter((h) => h.status !== "registered").length }
   }, [preview, skipHeaders, skipDetails, skipLinks])
 
+  // SO仕様：読み取り結果を、ノードの行とリレーションシップの行にする（直した名前を当てて、同じ名前の行は1つにまとめる）
+  const specView: SpecView | null = useMemo(() => {
+    if (!preview) return null
+    const { check: c } = preview
+    const index = specNodeIndex(c.spec.nodes)
+    const nodeIdOfRecord = new Map(c.records.map((r) => [r.recordKey, r.nodeId]))
+    const registeredPairs = new Set(c.spec.links.map((l) => `${l.startNodeId}|${l.endNodeId}`))
+    const rows = new Map<string, SpecNodeRow & { so: Set<string> }>()
+    const links = new Map<string, SpecLinkRow>()
+    const rejected = new Map<string, string[]>()
+    for (const h of preview.headers) {
+      const text = h.properties[SPEC_SOURCE_PROPERTY] ?? ""
+      const res = specReads[text]
+      if (!res) continue
+      if (res.rejected.length > 0) rejected.set(text, res.rejected)
+      for (const r of res.reads) {
+        const baseKey = specKey(r.name)
+        const input = specRenames[baseKey] ?? r.name
+        const name = input.trim()
+        const hit = name ? index.get(specKey(name)) : undefined
+        const key = name ? specKey(name) : `\u0000${baseKey}`
+        let row = rows.get(key)
+        if (!row) {
+          row = {
+            key, name: hit ? hit.node.name : name, input, baseKeys: [], words: [], methods: [],
+            status: hit ? "existing" : "new", nodeId: hit?.node.id, aliases: [], soCount: 0,
+            firstText: text, firstAt: at(h), empty: !name, so: new Set(),
+          }
+          rows.set(key, row)
+        }
+        if (!row.baseKeys.includes(baseKey)) row.baseKeys.push(baseKey)
+        if (!row.words.includes(r.word)) row.words.push(r.word)
+        if (!row.methods.includes(r.method)) row.methods.push(r.method)
+        // 名前を直した言葉は、元の言葉（読み取ったときの名前）を別名に入れる
+        if (name && specKey(r.name) !== specKey(row.name) && !row.aliases.some((a) => specKey(a) === specKey(r.name))) row.aliases.push(r.name)
+        row.so.add(h.recordKey)
+        const lk = specLinkKey({ headerKey: h.recordKey, nodeKey: key })
+        if (!links.has(lk)) {
+          const startId = h.status === "registered" ? nodeIdOfRecord.get(h.recordKey) : h.status === "reuse" ? h.reuseNodeId : undefined
+          const registered = !!startId && !!row.nodeId && registeredPairs.has(`${startId}|${row.nodeId}`)
+          links.set(lk, { headerKey: h.recordKey, nodeKey: key, method: r.method, registered, sourceDocName: h.file, at: at(h) })
+        }
+      }
+    }
+    return {
+      nodes: [...rows.values()].map(({ so, ...row }) => ({ ...row, soCount: so.size })),
+      links: [...links.values()],
+      rejected: [...rejected].map(([text, words]) => ({ text, words })),
+    }
+  }, [preview, specReads, specRenames])
+
+  // SO仕様で登録するもの（チェックを外したもの・登録済みのもの・名前が空のものを除く）
+  const toRegisterSpec: SpecToRegister | null = useMemo(() => {
+    if (!specView || !toRegister) return null
+    const headerOn = new Set(toRegister.headers.map((h) => h.recordKey))
+    const nodeByKey = new Map(specView.nodes.map((n) => [n.key, n]))
+    const links = specView.links.filter((l) =>
+      headerOn.has(l.headerKey) && !l.registered && !skipSpecNodes.has(l.nodeKey) && !nodeByKey.get(l.nodeKey)?.empty && !skipSpecLinks.has(specLinkKey(l)))
+    // 登録するリレーションシップが1本もない SO仕様ノードは、登録しない
+    const linked = new Set(links.map((l) => l.nodeKey))
+    const nodes = specView.nodes.filter((n) => linked.has(n.key))
+    const noLink = new Set(specView.nodes.filter((n) => !n.empty && !skipSpecNodes.has(n.key) && !linked.has(n.key)).map((n) => n.key))
+    return { nodes, links, noLink, newNodes: nodes.filter((n) => n.status === "new").length }
+  }, [specView, toRegister, skipSpecNodes, skipSpecLinks])
+
   const onFiles = async (list: FileList | null) => {
     if (!list || list.length === 0) return
     setReading(true)
@@ -424,12 +548,50 @@ export function TableImportScreen({ active }: { active?: boolean }) {
       setSkipHeaders(new Set())
       setSkipDetails(new Set())
       setSkipLinks(new Set())
+      resetSpec()
       setTab("headers")
     } catch (e) {
       setError(e instanceof Error ? e.message : "抽出に失敗しました")
     } finally {
       setBuilding(false)
     }
+  }
+
+  // SO仕様の読み取り：抽出結果が出たら、まだ読んでいない品目名を小分けにして読む（照らし合わせ → 残りを LLM）。
+  // 重複の選び方を変えて品目名が増えたら、増えた分だけ読む
+  useEffect(() => {
+    if (!preview || preview.check.spec.problems.length > 0 || specError) return
+    const texts = [...new Set(preview.headers.map((h) => (h.properties[SPEC_SOURCE_PROPERTY] ?? "").trim()))]
+      .filter((t) => t && !specRequested.current.has(t))
+    if (texts.length === 0) return
+    for (const t of texts) specRequested.current.add(t)
+    setSpecReading((cur) => ({ done: cur?.done ?? 0, total: (cur?.total ?? 0) + texts.length }))
+    const batches: string[][] = []
+    for (let i = 0; i < texts.length; i += 50) batches.push(texts.slice(i, i + 50))
+    ;(async () => {
+      try {
+        await runWithConcurrency(batches.map((b) => async () => {
+          const json = await postRetry("specRead", { texts: b })
+          setSpecReads((cur) => {
+            const next = { ...cur }
+            for (const r of json.results as SpecTextResult[]) next[r.text] = r
+            return next
+          })
+          setSpecReading((cur) => (cur ? { ...cur, done: cur.done + b.length } : cur))
+        }), 3)
+        setSpecReading((cur) => (cur && cur.done >= cur.total ? null : cur))
+      } catch (e) {
+        setSpecError(e instanceof Error ? e.message : "SO仕様の読み取りに失敗しました")
+        setSpecReading(null)
+      }
+    })()
+  }, [preview, specError]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // 読み取りに失敗したとき：読めていない品目名を読み直す
+  const retrySpec = () => {
+    specRequested.current = new Set(Object.keys(specReads))
+    setSpecReading(null)
+    setSpecError("")
   }
 
   const apply = async () => {
@@ -446,7 +608,11 @@ export function TableImportScreen({ active }: { active?: boolean }) {
       "次の内容で登録します。",
       `・${H}ノード：${toRegister.writtenHeaders} 件`,
       `・${D}ノード：${toRegister.details.length} 件`,
-      `・リレーションシップ：${toRegister.links.length} 件`,
+      `・リレーションシップ（構成部品）：${toRegister.links.length} 件`,
+      ...(toRegisterSpec ? [
+        `・${SPEC_LABEL_NAME}ノード：新規 ${toRegisterSpec.newNodes} 件`,
+        `・リレーションシップ（仕様）：${toRegisterSpec.links.length} 件`,
+      ] : []),
     ].join("\n")
     if (!confirm(msg)) return
     setApplying(true)
@@ -495,10 +661,38 @@ export function TableImportScreen({ active }: { active?: boolean }) {
         createdLinks += json.created
         skippedLinks += json.skipped
       }
+      // SO仕様：ノード（今あるノードは使う。名前を直した行は元の言葉を別名に入れる）→ リレーションシップ（仕様）
+      const spec = { created: 0, aliases: 0, links: 0, skipped: 0 }
+      if (toRegisterSpec && toRegisterSpec.links.length > 0) {
+        const specIds = new Map<string, string>()
+        const nodeItems = toRegisterSpec.nodes.map((n) => ({ key: n.key, name: n.name, aliases: n.aliases }))
+        for (let i = 0; i < nodeItems.length; i += 100) {
+          setProgress(`${SPEC_LABEL_NAME}ノード ${Math.min(i + 100, nodeItems.length)} / ${nodeItems.length}`)
+          const json = await postRetry("specNodes", { items: nodeItems.slice(i, i + 100) })
+          for (const r of json.results) {
+            specIds.set(r.key, r.nodeId)
+            if (r.created) spec.created++
+            spec.aliases += r.addedAliases
+          }
+        }
+        const specLinks = toRegisterSpec.links.flatMap((l) => {
+          const startNodeId = headerIds.get(l.headerKey)
+          const endNodeId = specIds.get(l.nodeKey)
+          return startNodeId && endNodeId ? [{ startNodeId, endNodeId, sourceDocName: l.sourceDocName }] : []
+        })
+        for (let i = 0; i < specLinks.length; i += 300) {
+          setProgress(`リレーションシップ（仕様） ${Math.min(i + 300, specLinks.length)} / ${specLinks.length}`)
+          const json = await postRetry("links", { kind: "spec", items: specLinks.slice(i, i + 300) })
+          spec.links += json.created
+          spec.skipped += json.skipped
+        }
+      }
       setResult(
         `登録しました。${H}ノード：新規 ${createdHeaders} 件（今あるノードに登録したもの ${reusedHeaders} 件、前の取り込みで登録済みのため登録しなかったもの ${p.headers.length - createdHeaders - reusedHeaders} 件）／` +
         `${D}ノード：新規 ${detailCount.created} 件・今あるノードにプロパティの値やラベルを登録したもの ${detailCount.updated} 件／` +
-        `リレーションシップ：新規 ${createdLinks} 件（登録済みのため登録しなかったもの ${skippedLinks} 件）`,
+        `リレーションシップ（構成部品）：新規 ${createdLinks} 件（登録済みのため登録しなかったもの ${skippedLinks} 件）／` +
+        `${SPEC_LABEL_NAME}ノード：新規 ${spec.created} 件（別名に入れた元の言葉 ${spec.aliases} 件）／` +
+        `リレーションシップ（仕様）：新規 ${spec.links} 件（登録済みのため登録しなかったもの ${spec.skipped} 件）`,
       )
       setCheck(null)
     } catch (e) {
@@ -757,6 +951,27 @@ export function TableImportScreen({ active }: { active?: boolean }) {
                 <>
                   <PreviewView preview={preview} draft={setting} tab={tab} setTab={setTab}
                     toRegister={toRegister} skipHeaders={skipHeaders} skipDetails={skipDetails} skipLinks={skipLinks}
+                    spec={{
+                      view: specView, toRegister: toRegisterSpec, reading: specReading, error: specError, onRetry: retrySpec,
+                      skipNodes: skipSpecNodes, skipLinks: skipSpecLinks,
+                      onToggleNode: (key, on) => {
+                        const next = new Set(skipSpecNodes)
+                        if (on) next.delete(key)
+                        else next.add(key)
+                        setSkipSpecNodes(next)
+                      },
+                      onToggleLink: (key, on) => {
+                        const next = new Set(skipSpecLinks)
+                        if (on) next.delete(key)
+                        else next.add(key)
+                        setSkipSpecLinks(next)
+                      },
+                      onRename: (row, value) => {
+                        const next = { ...specRenames }
+                        for (const k of row.baseKeys) next[k] = value
+                        setSpecRenames(next)
+                      },
+                    }}
                     onToggleLink={(key, on) => {
                       const next = new Set(skipLinks)
                       if (on) next.delete(key)
@@ -784,7 +999,8 @@ export function TableImportScreen({ active }: { active?: boolean }) {
                   {/* 登録する（一覧の一番下） */}
                   <div className="flex items-center justify-end gap-3 border-t border-border pt-3">
                     {progress && <span className="text-xs text-muted-foreground">{progress}</span>}
-                    <Button variant="success" className={cn("h-9 px-4", OFF)} onClick={apply} disabled={applying || preview.check.problems.length > 0}>
+                    {specReading && <span className="text-xs text-muted-foreground">{SPEC_LABEL_NAME}を読み取り終わると、登録できます</span>}
+                    <Button variant="success" className={cn("h-9 px-4", OFF)} onClick={apply} disabled={applying || preview.check.problems.length > 0 || !!specReading}>
                       {applying && <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />}登録する
                     </Button>
                   </div>
@@ -802,7 +1018,32 @@ export function TableImportScreen({ active }: { active?: boolean }) {
 // ─────────────────────────────────────────────
 // 抽出結果の一覧
 // ─────────────────────────────────────────────
-type Tab = "headers" | "details" | "links" | "skipped" | "other"
+type Tab = "headers" | "details" | "links" | "specNodes" | "specLinks" | "skipped" | "other"
+
+type SpecProps = {
+  view: SpecView | null
+  toRegister: SpecToRegister | null
+  reading: { done: number; total: number } | null
+  error: string
+  onRetry: () => void
+  skipNodes: Set<string>
+  skipLinks: Set<string>
+  onToggleNode: (key: string, on: boolean) => void
+  onToggleLink: (key: string, on: boolean) => void
+  onRename: (row: SpecNodeRow, value: string) => void
+}
+
+// SO仕様ノードの名前の入力欄。打っている途中で行がまとまって入力が途切れないよう、確定（Enter・欄を離れる）したときに反映する
+function SpecNameInput({ row, onRename }: { row: SpecNodeRow; onRename: (row: SpecNodeRow, value: string) => void }) {
+  const [value, setValue] = useState(row.input)
+  useEffect(() => setValue(row.input), [row.input])
+  const commit = () => { if (value !== row.input) onRename(row, value) }
+  return (
+    <Input className="h-7 min-w-44 text-xs font-medium" value={value}
+      onChange={(e) => setValue(e.target.value)} onBlur={commit}
+      onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur() }} />
+  )
+}
 
 function PreviewView({
   preview,
@@ -817,6 +1058,7 @@ function PreviewView({
   onToggleHeader,
   onToggleDetail,
   onToggleReuse,
+  spec,
 }: {
   preview: Preview
   draft: TableImportSettingBody
@@ -830,6 +1072,7 @@ function PreviewView({
   onToggleHeader: (recordKey: string, on: boolean) => void
   onToggleDetail: (name: string, on: boolean) => void
   onToggleReuse: (recordKey: string, on: boolean) => void
+  spec: SpecProps
 }) {
   const { plan, check, headers, details } = preview
   // 同じ名前のノードが既にあるもの（新しく作るか、作らずに今あるノードにつなぐかを選ぶ）
@@ -882,7 +1125,17 @@ function PreviewView({
     const hit = (vals: string[]) => !q || vals.some((v) => fold(v).includes(q))
     return shownSkipped.filter((s) => hit([s.at, s.summary]))
   }, [shownSkipped, q]) // eslint-disable-line react-hooks/exhaustive-deps
-  const total = tab === "headers" ? fHeaders.length : tab === "details" ? fDetails.length : tab === "links" ? fLinks.length : tab === "skipped" ? fSkipped.length : 0
+  const specNodeByKey = useMemo(() => new Map((spec.view?.nodes ?? []).map((n) => [n.key, n])), [spec.view])
+  const fSpecNodes = useMemo(() => {
+    const hit = (vals: string[]) => !q || vals.some((v) => fold(v).includes(q))
+    return (spec.view?.nodes ?? []).filter((n) => hit([n.name, n.input, ...n.words, n.firstText]))
+  }, [spec.view, q]) // eslint-disable-line react-hooks/exhaustive-deps
+  const fSpecLinks = useMemo(() => {
+    const hit = (vals: string[]) => !q || vals.some((v) => fold(v).includes(q))
+    return (spec.view?.links ?? []).filter((l) => hit([headerByKey.get(l.headerKey)?.name ?? "", specNodeByKey.get(l.nodeKey)?.name ?? ""]))
+  }, [spec.view, headerByKey, specNodeByKey, q]) // eslint-disable-line react-hooks/exhaustive-deps
+  const total = tab === "headers" ? fHeaders.length : tab === "details" ? fDetails.length : tab === "links" ? fLinks.length
+    : tab === "specNodes" ? fSpecNodes.length : tab === "specLinks" ? fSpecLinks.length : tab === "skipped" ? fSkipped.length : 0
   const pageOf = <T,>(xs: T[]) => xs.slice(page * PAGE, (page + 1) * PAGE)
 
   // 登録する内容の列は色を付け、確認用の列（登録しない）と分ける。見出しは透けない色にする
@@ -934,17 +1187,41 @@ function PreviewView({
 
       {/* 登録される数 */}
       <div className="text-sm font-medium">登録する数</div>
-      <div className="grid grid-cols-3 gap-2 md:max-w-xl">
+      <div className="grid grid-cols-5 gap-2 md:max-w-4xl">
         <Stat label={`${draft.header.labelName}ノード`} value={toRegister.writtenHeaders} />
         <Stat label={`${draft.detail.labelName}ノード`} value={toRegister.details.length} />
-        <Stat label="リレーションシップ" value={toRegister.links.length} />
+        <Stat label="リレーションシップ（構成部品）" value={toRegister.links.length} />
+        <Stat label={`${SPEC_LABEL_NAME}ノード`} value={spec.toRegister?.newNodes ?? 0} />
+        <Stat label="リレーションシップ（仕様）" value={spec.toRegister?.links.length ?? 0} />
       </div>
+
+      {/* SO仕様の読み取りの状態（読み取れないとき・読み取り中・失敗したとき） */}
+      {check.spec.problems.length > 0 && (
+        <div className="rounded-md border border-amber-400/60 bg-amber-50 p-3 text-sm dark:bg-amber-950/30">
+          <div className="mb-1 font-medium">{SPEC_LABEL_NAME}は読み取りません（{draft.header.labelName}・{draft.detail.labelName}は、このまま登録できます）</div>
+          {check.spec.problems.map((p) => <div key={p}>・{p}</div>)}
+        </div>
+      )}
+      {spec.reading && (
+        <div className="flex items-center gap-1.5 text-sm text-muted-foreground">
+          <Loader2 className="h-4 w-4 animate-spin" />
+          {SPEC_LABEL_NAME}を読み取っています（品目名 {spec.reading.done.toLocaleString()} / {spec.reading.total.toLocaleString()} 件）
+        </div>
+      )}
+      {spec.error && (
+        <div className="flex flex-wrap items-center gap-3 rounded-md border border-destructive/40 bg-destructive/5 p-3 text-sm text-destructive">
+          <span>{spec.error}（{draft.header.labelName}・{draft.detail.labelName}は、このまま登録できます）</span>
+          <Button variant="outline" className="h-8 gap-1.5" onClick={spec.onRetry}><RotateCw className="h-3.5 w-3.5" />読み直す</Button>
+        </div>
+      )}
 
       <div className="flex gap-1 border-b border-border">
         {([
           ["headers", `${draft.header.labelName}ノード`],
           ["details", `${draft.detail.labelName}ノード`],
-          ["links", "リレーションシップ"],
+          ["links", "リレーションシップ（構成部品）"],
+          ["specNodes", `${SPEC_LABEL_NAME}ノード`],
+          ["specLinks", "リレーションシップ（仕様）"],
           ["skipped", "登録しない行"],
           ["other", "対象外・そのほか"],
         ] as const).map(([id, label]) => (
@@ -955,10 +1232,11 @@ function PreviewView({
         ))}
       </div>
 
-      {(tab === "headers" || tab === "details" || tab === "links" || tab === "skipped") && (
+      {tab !== "other" && (
         <div className="flex flex-wrap items-center gap-3">
           <Input className="h-8 w-80"
-            placeholder={tab === "links" ? "絞り込む（始点・終点のノード名）" : tab === "skipped" ? "絞り込む（場所・行の中身）" : "絞り込む（ノード名・プロパティの値）"}
+            placeholder={tab === "links" || tab === "specLinks" ? "絞り込む（始点・終点のノード名）" : tab === "skipped" ? "絞り込む（場所・行の中身）"
+              : tab === "specNodes" ? "絞り込む（ノード名・読み取った言葉・品目名）" : "絞り込む（ノード名・プロパティの値）"}
             value={query} onChange={(e) => setQuery(e.target.value)} />
           <span className="text-xs tabular-nums text-muted-foreground">
             {total === 0 ? "該当なし" : `${(page * PAGE + 1).toLocaleString()}〜${Math.min(total, (page + 1) * PAGE).toLocaleString()} 件目 ／ ${total.toLocaleString()} 件`}
@@ -1114,6 +1392,112 @@ function PreviewView({
             </tbody>
           </table>
         )}
+        {tab === "specNodes" && (
+          <table className="w-full border-separate border-spacing-0">
+            <thead className="sticky top-0 z-10">
+              <tr>
+                <th className={cn(h1, plainHead)} />
+                <th colSpan={2} className={cn(h1, regHead)}>登録する内容</th>
+                <th colSpan={6} className={cn(h1, plainHead, "border-l text-muted-foreground")}>確認用（登録しません）</th>
+              </tr>
+              <tr>
+                <th className={cn(h2, plainHead)}>登録する</th>
+                <th className={cn(h2, regHead)}>ラベル</th><th className={cn(h2, regHead)}>ノード名</th>
+                <th className={cn(h2, plainHead, "border-l")}>状態</th><th className={cn(h2, plainHead)}>読み取り方</th>
+                <th className={cn(h2, plainHead)}>読み取った言葉</th><th className={cn(h2, plainHead)}>つながる{draft.header.labelName}</th>
+                <th className={cn(h2, plainHead)}>読み取った品目名（最初の1件）</th><th className={cn(h2, plainHead)}>ファイル上の場所（最初に出てくる行）</th>
+              </tr>
+            </thead>
+            <tbody>
+              {fSpecNodes.length === 0 && (
+                <tr><td colSpan={9} className="px-2 py-3 text-xs text-muted-foreground">
+                  {spec.reading ? `${SPEC_LABEL_NAME}を読み取っています` : check.spec.problems.length > 0 ? `${SPEC_LABEL_NAME}は読み取りません` : "該当なし"}
+                </td></tr>
+              )}
+              <Limited items={pageOf(fSpecNodes)} render={(n) => {
+                const noLink = !!spec.toRegister?.noLink.has(n.key)
+                const on = !n.empty && !noLink && !spec.skipNodes.has(n.key)
+                return (
+                  <tr key={n.key} className={cn(!on && "opacity-50")}>
+                    <td className={cn(td, "text-center")}>
+                      <input type="checkbox" disabled={n.empty || noLink} checked={on} onChange={(e) => spec.onToggleNode(n.key, e.target.checked)} />
+                    </td>
+                    <td className={cn(td, reg, "whitespace-nowrap")}>{SPEC_LABEL_NAME}</td>
+                    <td className={cn(td, reg)}><SpecNameInput row={n} onRename={spec.onRename} /></td>
+                    <td className={cn(td, "min-w-48 border-l")}>
+                      {n.empty ? "登録しない（ノード名が空のため）"
+                        : noLink ? "登録しない（登録するリレーションシップがないため）"
+                        : n.status === "existing" ? (n.aliases.length > 0 ? `今あるノード「${n.name}」につなぐ（元の言葉を別名に入れる）` : `今あるノード「${n.name}」につなぐ`)
+                        : n.aliases.length > 0 ? "新規（元の言葉を別名に入れる）" : "新規"}
+                    </td>
+                    <td className={cn(td, "whitespace-nowrap")}>{n.methods.map((m) => SPEC_METHOD_LABEL[m]).join("・")}</td>
+                    <td className={cn(td, "whitespace-nowrap")}>{n.words.join(" ／ ")}</td>
+                    <td className={cn(td, "tabular-nums")}>{n.soCount}</td>
+                    <td className={cn(td, "min-w-56 text-muted-foreground")}>{n.firstText}</td>
+                    <td className={cn(td, "whitespace-nowrap text-muted-foreground")}>{n.firstAt}</td>
+                  </tr>
+                )
+              }} />
+            </tbody>
+          </table>
+        )}
+        {tab === "specLinks" && (
+          <table className="w-full border-separate border-spacing-0">
+            <thead className="sticky top-0 z-10">
+              <tr>
+                <th className={cn(h1, plainHead)} />
+                <th colSpan={4} className={cn(h1, regHead)}>登録する内容</th>
+                <th colSpan={3} className={cn(h1, plainHead, "border-l text-muted-foreground")}>確認用（登録しません）</th>
+              </tr>
+              <tr>
+                <th className={cn(h2, plainHead)}>登録する</th>
+                <th className={cn(h2, regHead)}>始点ノード</th><th className={cn(h2, regHead)}>リレーションシップタイプ</th><th className={cn(h2, regHead)}>終点ノード</th>
+                <th className={cn(h2, regHead)}>出典</th>
+                <th className={cn(h2, plainHead, "border-l")}>状態</th><th className={cn(h2, plainHead)}>読み取り方</th><th className={cn(h2, plainHead)}>ファイル上の場所</th>
+              </tr>
+            </thead>
+            <tbody>
+              {fSpecLinks.length === 0 && (
+                <tr><td colSpan={8} className="px-2 py-3 text-xs text-muted-foreground">
+                  {spec.reading ? `${SPEC_LABEL_NAME}を読み取っています` : check.spec.problems.length > 0 ? `${SPEC_LABEL_NAME}は読み取りません` : "該当なし"}
+                </td></tr>
+              )}
+              <Limited items={pageOf(fSpecLinks)} render={(l) => {
+                const h = headerByKey.get(l.headerKey)
+                const n = specNodeByKey.get(l.nodeKey)
+                const key = specLinkKey(l)
+                const startOff = !!h && h.status !== "registered" && skipHeaders.has(l.headerKey)
+                const endOff = !n || n.empty || spec.skipNodes.has(l.nodeKey)
+                const on = !l.registered && !startOff && !endOff && !spec.skipLinks.has(key)
+                return (
+                  <tr key={key} className={cn(!on && "opacity-50")}>
+                    <td className={cn(td, "text-center")}>
+                      <input type="checkbox" disabled={l.registered || startOff || endOff} checked={on} onChange={(e) => spec.onToggleLink(key, e.target.checked)} />
+                    </td>
+                    <td className={cn(td, reg, "whitespace-nowrap")}>
+                      <span className="text-muted-foreground">{draft.header.labelName}：</span>
+                      <span className="font-medium">{h?.name ?? ""}</span>
+                    </td>
+                    <td className={cn(td, reg, "whitespace-nowrap")}>{SPEC_REL_TYPE_NAME}</td>
+                    <td className={cn(td, reg, "whitespace-nowrap")}>
+                      <span className="text-muted-foreground">{SPEC_LABEL_NAME}：</span>
+                      <span className="font-medium">{n?.name || "（名前が空）"}</span>
+                    </td>
+                    <td className={cn(td, reg, "whitespace-nowrap", l.registered && "text-muted-foreground line-through")}>{l.sourceDocName}</td>
+                    <td className={cn(td, "min-w-48 border-l")}>
+                      {l.registered ? "前の取り込みで登録済み（今回は登録しない）"
+                        : startOff ? `登録しない（始点の${draft.header.labelName}ノードを登録しないため）`
+                        : endOff ? `登録しない（終点の${SPEC_LABEL_NAME}ノードを登録しないため）`
+                        : "新規"}
+                    </td>
+                    <td className={cn(td, "whitespace-nowrap")}>{SPEC_METHOD_LABEL[l.method]}</td>
+                    <td className={cn(td, "whitespace-nowrap text-muted-foreground")}>{l.at}</td>
+                  </tr>
+                )
+              }} />
+            </tbody>
+          </table>
+        )}
         {tab === "skipped" && (
           <div>
             <div className="flex flex-wrap gap-1.5 border-b border-border p-2">
@@ -1174,6 +1558,19 @@ function PreviewView({
                     {unmatched.length > LIST_LIMIT && (
                       <tr><td colSpan={3} className="px-2 py-2 text-xs text-muted-foreground">ほか {unmatched.length - LIST_LIMIT} 件（先頭の {LIST_LIMIT} 件だけを表示しています）</td></tr>
                     )}
+                  </tbody>
+                </table>
+              )}
+            </div>
+            <div>
+              <div className="mb-1 font-medium">{SPEC_LABEL_NAME}の読み取りで、LLM が返したが品目名に書かれていないため使わなかった言葉</div>
+              {(spec.view?.rejected.length ?? 0) === 0 ? <div className="text-muted-foreground">ありません</div> : (
+                <table className="w-auto">
+                  <thead><tr><th className={cn(h2, plainHead)}>使わなかった言葉</th><th className={cn(h2, plainHead)}>品目名</th></tr></thead>
+                  <tbody>
+                    {spec.view!.rejected.slice(0, LIST_LIMIT).map((r) => (
+                      <tr key={r.text}><td className={cn(td, "whitespace-nowrap")}>{r.words.join("、")}</td><td className={cn(td, "text-muted-foreground")}>{r.text}</td></tr>
+                    ))}
                   </tbody>
                 </table>
               )}
