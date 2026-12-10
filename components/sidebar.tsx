@@ -83,6 +83,9 @@ export function Sidebar({
         <div className="leading-tight">
           <p className="text-sm font-semibold tracking-tight text-white">Graph Navi</p>
           <p className="text-[11px] text-zinc-400">ナレッジグラフ構築支援ツール</p>
+          <p className="text-[11px] text-zinc-500">
+            バージョン {process.env.NEXT_PUBLIC_APP_COMMIT || "開発中"}
+          </p>
         </div>
       </div>
 
