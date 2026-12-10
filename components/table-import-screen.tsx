@@ -2,11 +2,12 @@
 
 // SO部品摘要表の取り込み：エクセルから SO・品番のノードと、そのあいだのリレーションシップをまとめて作る。
 //   1) 取り込む機種を選ぶ（管理表番号の先頭2文字 → 機種名・別の呼び方・ラベル付与の識別テキスト。一覧はプロジェクトに保存する）
-//   2) 品番ノードに付けるラベルを決める（記号 → 付与するラベル。全機種で1つ。一覧はプロジェクトに保存する）
-//   3) エクセルを選ぶ。抽出する
-//   4) 抽出結果を確かめる。重複（シートの重複・行の重複）があれば、どれを残すかを選ぶ（取り込むたびに選ぶ。保存しない）。
-//      登録しないノードはチェックを外す。一番下の「登録する」で登録する
-//      SO の品目名から SO仕様も読み取り（lib/so-spec-import.ts）、「SO仕様ノード」「リレーションシップ（仕様）」のタブに出す。
+//   2) 品番ノードに付けるラベルを決める（記号 → 付与するラベル。全機種で1つ。一覧はプロジェクトに保存する）。「AはBを構成部品に持つ」を抽出するときだけ出す
+//   3) エクセルを選ぶ。抽出するもの（SO →「AはBを構成部品に持つ」→ 品番、SO →「AはBを仕様に持つ」→ SO仕様）を選んで抽出する
+//   4) 抽出結果を確かめる。別のシートにある同じ SO（管理表番号・工事名・発行日が同じ）は、自動で1つの SO にまとめる（mergeSameSos）。
+//      同じ SO のノードが今あれば、新しく作らずにそれにつなぐ。登録済みのものは出さない・数えない。
+//      登録しないノードはチェックを外す。一番下の「登録する」で登録する（その横に登録する数を出す）
+//      SO の品目名から SO仕様も読み取り（lib/so-spec-import.ts）、「SO仕様ノード」「リレーションシップ（AはBを仕様に持つ）」のタブに出す。
 //      SO仕様ノードの名前は登録の前に直せる。直した行は、元の言葉をそのノードの別名に入れる
 // 読み方は lib/so-parts-import.ts に固定してある。組み立ては lib/table-import.ts。
 
@@ -16,6 +17,7 @@ import { Button, buttonVariants } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { TopBar } from "@/components/top-bar"
 import { cn } from "@/lib/utils"
+import { widthFoldName } from "@/lib/normalize"
 import { useProject } from "@/app/project-context"
 import { readXlsx } from "@/lib/xlsx-read"
 import { runWithConcurrency } from "@/lib/concurrency"
@@ -51,31 +53,35 @@ import {
   type TableImportSettingBody,
 } from "@/lib/table-import"
 import {
-  KEEP_ALL,
   MODEL_PREFIX_LENGTH,
   cleanLabelRules,
   cleanModels,
-  excludedHeaderKeys,
-  excludedSheets,
-  findRowDuplicates,
   findSheetDuplicates,
+  mergeSameSos,
   sheetKey,
   labelMarkers,
   normCode,
   partLabels,
   soPartsSetting,
+  type MergedSo,
   type ModelEntry,
   type PartLabelRule,
 } from "@/lib/so-parts-import"
 
+// 抽出するもの（SO → 品番、SO → SO仕様）。選んだものだけを読み取り、出し、登録する
+const PART_REL = "AはBを構成部品に持つ"
+type Targets = { parts: boolean; spec: boolean }
+
 type CheckResult = {
   // SO仕様：読み取れない理由（ラベル・リレーションシップタイプの欠け）、登録済みのノードと「AはBを仕様に持つ」
   spec: { problems: string[]; nodes: SpecNode[]; links: { startNodeId: string; endNodeId: string }[] }
+  // 登録済みの「AはBを構成部品に持つ」
+  partLinks: { startNodeId: string; endNodeId: string }[]
   problems: string[]
   missingProps: { labelName: string; name: string; dataType: string }[]
   headerNames: string[]
   // recordSources：そのノードのラベルの「出典を記録する」がオンか（オンのノードにだけ出典を足す）
-  headerNodes: { id: string; name: string; recordSources: boolean }[]
+  headerNodes: { id: string; name: string; properties: Record<string, string>; recordSources: boolean }[]
   records: { recordKey: string; nodeId: string }[]
   details: { id: string; name: string; labelIds: string[]; properties: Record<string, string>; recordSources: boolean }[]
   // 始点・終点のラベルの、ノード名の制約（半角の英数字・記号だけ）
@@ -84,19 +90,32 @@ type CheckResult = {
   recordSources: { header: boolean; detail: boolean }
 }
 
-// new：新しく作る／registered：前の取り込みで作った（飛ばす）／reuse：新しく作らず、同じ名前の今あるノードにつなぐ
+// new：新しく作る／registered：前の取り込みで作った（飛ばす）／reuse：新しく作らず、同じ SO の今あるノードにつなぐ
 // recordSources：このノードに出典（ファイル名）を足すか
 type HeaderRow = PlannedHeader & { status: "new" | "registered" | "reuse"; name: string; reuseNodeId?: string; recordSources: boolean }
 
-// SOノードの名前を決める。reuse に入っている行は、新しく作らずに同じ名前の今あるノードにつなぐ
-function resolveHeaders(plan: ImportPlan, check: CheckResult, reuse: Set<string>): HeaderRow[] {
+// 同じ SO かを見分けるプロパティ（管理表番号はノード名）。工事名は前後の空白、発行日は書き方（2011/1/5 と 2011-01-05）の違いを区別しない
+const SAME_SO_TEXT = "工事名"
+const SAME_SO_DATE = "発行日"
+const dateKey = (v: string | undefined) => (v ?? "").match(/\d+/g)?.map((x) => String(Number(x))).join("-") ?? ""
+const sameSo = (a: Record<string, string>, b: Record<string, string>) =>
+  (a[SAME_SO_TEXT] ?? "").trim() === (b[SAME_SO_TEXT] ?? "").trim() && dateKey(a[SAME_SO_DATE]) === dateKey(b[SAME_SO_DATE])
+
+// SOノードの名前を決める。管理表番号・工事名・発行日がすべて同じ SO ノードが今あれば、新しく作らずにそれにつなぐ（選ばせない）。
+// 管理表番号が同じで工事名か発行日が違うものは別の SO として、名前に発行日を添えて新しく作る
+function resolveHeaders(plan: ImportPlan, check: CheckResult): HeaderRow[] {
   const recorded = new Set(check.records.map((r) => r.recordKey))
-  const byName = new Map(check.headerNodes.map((n) => [n.name, n]))
+  // 今あるノードを、名前の元（「C2Z-116(2011/1/5)」なら「C2Z-116」）ごとにまとめる
+  const byBase = new Map<string, CheckResult["headerNodes"]>()
+  for (const n of check.headerNodes) {
+    const base = n.name.replace(/\(.*\)$/, "")
+    byBase.set(base, [...(byBase.get(base) ?? []), n])
+  }
   const taken = new Set(check.headerNames)
   return plan.headers.map((h) => {
     if (recorded.has(h.recordKey)) return { ...h, status: "registered", name: h.baseName, recordSources: false }
-    const existing = byName.get(h.baseName)
-    if (existing && reuse.has(h.recordKey)) return { ...h, status: "reuse", name: h.baseName, reuseNodeId: existing.id, recordSources: existing.recordSources }
+    const existing = (byBase.get(h.baseName) ?? []).find((n) => sameSo(n.properties, h.properties))
+    if (existing) return { ...h, status: "reuse", name: existing.name, reuseNodeId: existing.id, recordSources: existing.recordSources }
     const name = headerNodeName(h.baseName, h.suffixValue, (n) => taken.has(n), check.codeName.header)
     taken.add(name)
     return { ...h, status: "new", name, recordSources: check.recordSources.header }
@@ -120,6 +139,10 @@ type Preview = {
   check: CheckResult
   headers: HeaderRow[]
   details: DetailRow[]
+  // 1つにまとめた同じ SO
+  merged: MergedSo[]
+  // 登録済みの「AはBを構成部品に持つ」の linkKey。画面に出さず、数えず、登録もしない
+  registeredLinks: Set<string>
 }
 
 // SO仕様ノードの行。key は登録する名前の照合キー（名前が空の行は、元のキーの前に \u0000 を付けたもの）
@@ -180,25 +203,6 @@ function Limited<T>({ items, render }: { items: T[]; render: (item: T, i: number
   )
 }
 
-// どれを残すかを選ぶ欄（ラジオボタンの並び）
-function KeepChoice({ name, options, value, onChange }: {
-  name: string
-  options: { value: string; label: string }[]
-  value: string | undefined
-  onChange: (v: string) => void
-}) {
-  return (
-    <div className="flex flex-wrap gap-x-4 gap-y-1">
-      {options.map((o) => (
-        <label key={o.value} className="flex items-center gap-1.5 text-sm">
-          <input type="radio" name={name} checked={value === o.value} onChange={() => onChange(o.value)} />
-          {o.label}
-        </label>
-      ))}
-    </div>
-  )
-}
-
 const th = "sticky top-0 bg-muted px-2 py-1.5 text-left text-xs font-medium text-muted-foreground"
 const td = "min-w-16 border-t border-border px-2 py-1 align-top text-xs"
 const HEADER_COLUMN = "管理表番号"
@@ -224,19 +228,16 @@ export function TableImportScreen({ active }: { active?: boolean }) {
   const [labels, setLabels] = useState<Label[]>([])
   const [files, setFiles] = useState<TableFile[]>([])
   const [reading, setReading] = useState(false)
-  // 重複で残すもの（重複ごと。保存しない）
-  const [sheetChoice, setSheetChoice] = useState<Record<string, string>>({})
-  const [rowChoice, setRowChoice] = useState<Record<string, string>>({})
   // 抽出した時点の、DB の状態（登録済みのもの・今あるノード）。null＝まだ抽出していない
   const [check, setCheck] = useState<CheckResult | null>(null)
+  // 抽出するもの。変えたら抽出し直す
+  const [targets, setTargets] = useState<Targets>({ parts: true, spec: true })
   const [building, setBuilding] = useState(false)
   const [applying, setApplying] = useState(false)
   const [progress, setProgress] = useState("")
   const [result, setResult] = useState<string>("")
   const [error, setError] = useState("")
   const [tab, setTab] = useState<Tab>("headers")
-  // 新しく作らず、同じ名前の今あるノードにつなぐ行（記録の鍵）。抽出し直しても選んだままにする
-  const [reuse, setReuse] = useState<Set<string>>(new Set())
   // 一覧で「登録する」のチェックを外したもの（SO は記録の鍵、品番は名前）
   const [skipHeaders, setSkipHeaders] = useState<Set<string>>(new Set())
   const [skipDetails, setSkipDetails] = useState<Set<string>>(new Set())
@@ -291,9 +292,6 @@ export function TableImportScreen({ active }: { active?: boolean }) {
     setCheck(null)
     setResult("")
     setError("")
-    setSheetChoice({})
-    setRowChoice({})
-    setReuse(new Set())
     resetSpec()
   }, [projectId])
 
@@ -372,20 +370,12 @@ export function TableImportScreen({ active }: { active?: boolean }) {
     )
     return findSheetDuplicates(tables).filter((g) => g.sheets.some((s) => hasTarget.has(sheetKey(s))))
   }, [tables, chosenModels])
-  const exSheets = useMemo(() => excludedSheets(sheetDups, sheetChoice), [sheetDups, sheetChoice])
-  // 行の重複（シートの重複で外すシートを除いて見つける）
-  const rowDups = useMemo(() => {
-    if (!tables || chosenModels.length === 0) return []
-    return findRowDuplicates(buildPlan(soPartsSetting(chosenModels, { sheets: exSheets }), tables, check?.codeName), sheetDups)
-  }, [tables, chosenModels, exSheets, sheetDups, check])
-  const undecided = sheetDups.filter((g) => !sheetChoice[g.id]).length + rowDups.filter((g) => !rowChoice[g.id]).length
-
-  // 抽出結果：重複で残すものを選ぶと、その場で作り直す
+  // 抽出結果。別のシートにある同じ SO は1つにまとめる（前の取り込みで登録した行を残す）
   const preview: Preview | null = useMemo(() => {
-    if (!check || !tables || undecided > 0) return null
-    const s = soPartsSetting(chosenModels, { sheets: exSheets, headerKeys: excludedHeaderKeys(rowDups, rowChoice) })
-    const plan = buildPlan(s, tables, check.codeName)
-    const headers = resolveHeaders(plan, check, reuse)
+    if (!check || !tables) return null
+    const s = soPartsSetting(chosenModels)
+    const { plan, merged } = mergeSameSos(buildPlan(s, tables, check.codeName), new Set(check.records.map((r) => r.recordKey)), sheetDups)
+    const headers = resolveHeaders(plan, check)
     const existing = new Map(check.details.map((d) => [d.name, d]))
     // 品番ノードに付けるラベル（保存してある一覧で決める。登録のときもサーバが同じ一覧で決める）
     const markers = labelMarkers(chosenModels)
@@ -413,8 +403,17 @@ export function TableImportScreen({ active }: { active?: boolean }) {
         unmatched: found.unmatched,
       }
     })
-    return { plan, check, headers, details }
-  }, [check, tables, undecided, chosenModels, exSheets, rowDups, rowChoice, reuse, savedRules, labels, labelName])
+    const nodeIdOfRecord = new Map(check.records.map((r) => [r.recordKey, r.nodeId]))
+    const startIdOf = new Map(headers.map((h) => [h.recordKey, h.status === "registered" ? nodeIdOfRecord.get(h.recordKey) : h.status === "reuse" ? h.reuseNodeId : undefined]))
+    const endIdOf = new Map(check.details.map((d) => [d.name, d.id]))
+    const pairs = new Set(check.partLinks.map((l) => `${l.startNodeId}|${l.endNodeId}`))
+    const registeredLinks = new Set(plan.links.filter((l) => {
+      const a = startIdOf.get(l.headerKey)
+      const b = endIdOf.get(l.detailName)
+      return !!a && !!b && pairs.has(`${a}|${b}`)
+    }).map(linkKey))
+    return { plan, check, headers, details, merged, registeredLinks }
+  }, [check, tables, chosenModels, sheetDups, savedRules, labels, labelName])
 
   // 登録するもの（チェックを外したもの・登録済みのものを除く）
   const toRegister = useMemo(() => {
@@ -423,17 +422,27 @@ export function TableImportScreen({ active }: { active?: boolean }) {
     const keys = new Set(headers.map((h) => h.recordKey))
     const chosen = preview.details.filter((d) => !skipDetails.has(d.name))
     const names = new Set(chosen.map((d) => d.name))
-    const links = preview.plan.links.filter((l) => keys.has(l.headerKey) && names.has(l.detailName) && !skipLinks.has(linkKey(l)))
-    // 登録するリレーションシップが1本もない品番ノードは、登録しない
-    const linked = new Set(links.map((l) => l.detailName))
-    const details = chosen.filter((d) => linked.has(d.name))
-    const noLink = new Set(chosen.filter((d) => !linked.has(d.name)).map((d) => d.name))
-    return { headers, details, links, noLink, writtenHeaders: headers.filter((h) => h.status !== "registered").length }
-  }, [preview, skipHeaders, skipDetails, skipLinks])
+    // 「AはBを構成部品に持つ」を抽出しないときは、品番もリレーションシップも登録しない
+    const all = targets.parts ? preview.plan.links.filter((l) => keys.has(l.headerKey) && names.has(l.detailName) && !skipLinks.has(linkKey(l))) : []
+    // 登録済みのリレーションシップは登録しない
+    const links = all.filter((l) => !preview.registeredLinks.has(linkKey(l)))
+    // リレーションシップが1本もない品番ノードは、登録しない（登録済みのリレーションシップがあれば、更新はする）
+    const linked = new Set(all.map((l) => l.detailName))
+    const newLinked = new Set(links.map((l) => l.detailName))
+    // 登録済みで変わらない品番ノードも、新しいリレーションシップの終点なら、そのノードを使うためにサーバへ送る（数えない）
+    const details = chosen.filter((d) => linked.has(d.name) && (d.status !== "unchanged" || newLinked.has(d.name)))
+    const noLink = new Set(targets.parts ? chosen.filter((d) => !linked.has(d.name)).map((d) => d.name) : [])
+    return {
+      headers, details, links, noLink,
+      // 新しく作る SO だけを数える（前の取り込みで登録したもの・今あるノードにつなぐものは数えない）
+      writtenHeaders: headers.filter((h) => h.status === "new").length,
+      writtenDetails: details.filter((d) => d.status !== "unchanged").length,
+    }
+  }, [preview, targets.parts, skipHeaders, skipDetails, skipLinks])
 
   // SO仕様：読み取り結果を、ノードの行とリレーションシップの行にする（直した名前を当てて、同じ名前の行は1つにまとめる）
   const specView: SpecView | null = useMemo(() => {
-    if (!preview) return null
+    if (!preview || !targets.spec) return null
     const { check: c } = preview
     const index = specNodeIndex(c.spec.nodes)
     const nodeIdOfRecord = new Map(c.records.map((r) => [r.recordKey, r.nodeId]))
@@ -480,7 +489,7 @@ export function TableImportScreen({ active }: { active?: boolean }) {
       links: [...links.values()],
       rejected: [...rejected].map(([text, words]) => ({ text, words })),
     }
-  }, [preview, specReads, specRenames])
+  }, [preview, targets.spec, specReads, specRenames])
 
   // SO仕様で登録するもの（チェックを外したもの・登録済みのもの・名前が空のものを除く）
   const toRegisterSpec: SpecToRegister | null = useMemo(() => {
@@ -502,8 +511,6 @@ export function TableImportScreen({ active }: { active?: boolean }) {
     setError("")
     setCheck(null)
     setResult("")
-    setSheetChoice({})
-    setRowChoice({})
     try {
       const out: TableFile[] = []
       for (const f of Array.from(list)) out.push({ file: f.name, sheets: await readXlsx(await f.arrayBuffer()) })
@@ -558,9 +565,9 @@ export function TableImportScreen({ active }: { active?: boolean }) {
   }
 
   // SO仕様の読み取り：抽出結果が出たら、まだ読んでいない品目名を小分けにして読む（照らし合わせ → 残りを LLM）。
-  // 重複の選び方を変えて品目名が増えたら、増えた分だけ読む
+  // 抽出し直して品目名が増えたら、増えた分だけ読む
   useEffect(() => {
-    if (!preview || preview.check.spec.problems.length > 0 || specError) return
+    if (!preview || !targets.spec || preview.check.spec.problems.length > 0 || specError) return
     const texts = [...new Set(preview.headers.map((h) => (h.properties[SPEC_SOURCE_PROPERTY] ?? "").trim()))]
       .filter((t) => t && !specRequested.current.has(t))
     if (texts.length === 0) return
@@ -585,7 +592,7 @@ export function TableImportScreen({ active }: { active?: boolean }) {
         setSpecReading(null)
       }
     })()
-  }, [preview, specError]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [targets.spec, preview, specError]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // 読み取りに失敗したとき：読めていない品目名を読み直す
   const retrySpec = () => {
@@ -596,22 +603,25 @@ export function TableImportScreen({ active }: { active?: boolean }) {
 
   const apply = async () => {
     if (!preview || !toRegister) return
-    // チェックを外したものを除いて登録する
+    // チェックを外したもの・登録済みのものを除いて登録する
+    const sendDetails = new Set(toRegister.details.map((d) => d.name))
     const p = {
       ...preview,
       headers: toRegister.headers,
-      plan: { ...preview.plan, details: preview.plan.details.filter((d) => !skipDetails.has(d.name) && !toRegister.noLink.has(d.name)), links: toRegister.links },
+      plan: { ...preview.plan, details: preview.plan.details.filter((d) => sendDetails.has(d.name)), links: toRegister.links },
     }
     const H = setting.header.labelName
     const D = setting.detail.labelName
     const msg = [
       "次の内容で登録します。",
       `・${H}ノード：${toRegister.writtenHeaders} 件`,
-      `・${D}ノード：${toRegister.details.length} 件`,
-      `・リレーションシップ（構成部品）：${toRegister.links.length} 件`,
+      ...(targets.parts ? [
+        `・${D}ノード：${toRegister.writtenDetails} 件`,
+        `・リレーションシップ（${PART_REL}）：${toRegister.links.length} 件`,
+      ] : []),
       ...(toRegisterSpec ? [
         `・${SPEC_LABEL_NAME}ノード：新規 ${toRegisterSpec.newNodes} 件`,
-        `・リレーションシップ（仕様）：${toRegisterSpec.links.length} 件`,
+        `・リレーションシップ（${SPEC_REL_TYPE_NAME}）：${toRegisterSpec.links.length} 件`,
       ] : []),
     ].join("\n")
     if (!confirm(msg)) return
@@ -661,7 +671,7 @@ export function TableImportScreen({ active }: { active?: boolean }) {
         createdLinks += json.created
         skippedLinks += json.skipped
       }
-      // SO仕様：ノード（今あるノードは使う。名前を直した行は元の言葉を別名に入れる）→ リレーションシップ（仕様）
+      // SO仕様：ノード（今あるノードは使う。名前を直した行は元の言葉を別名に入れる）→「AはBを仕様に持つ」
       const spec = { created: 0, aliases: 0, links: 0, skipped: 0 }
       if (toRegisterSpec && toRegisterSpec.links.length > 0) {
         const specIds = new Map<string, string>()
@@ -681,19 +691,23 @@ export function TableImportScreen({ active }: { active?: boolean }) {
           return startNodeId && endNodeId ? [{ startNodeId, endNodeId, sourceDocName: l.sourceDocName }] : []
         })
         for (let i = 0; i < specLinks.length; i += 300) {
-          setProgress(`リレーションシップ（仕様） ${Math.min(i + 300, specLinks.length)} / ${specLinks.length}`)
+          setProgress(`リレーションシップ（${SPEC_REL_TYPE_NAME}） ${Math.min(i + 300, specLinks.length)} / ${specLinks.length}`)
           const json = await postRetry("links", { kind: "spec", items: specLinks.slice(i, i + 300) })
           spec.links += json.created
           spec.skipped += json.skipped
         }
       }
-      setResult(
-        `登録しました。${H}ノード：新規 ${createdHeaders} 件（今あるノードに登録したもの ${reusedHeaders} 件、前の取り込みで登録済みのため登録しなかったもの ${p.headers.length - createdHeaders - reusedHeaders} 件）／` +
-        `${D}ノード：新規 ${detailCount.created} 件・今あるノードにプロパティの値やラベルを登録したもの ${detailCount.updated} 件／` +
-        `リレーションシップ（構成部品）：新規 ${createdLinks} 件（登録済みのため登録しなかったもの ${skippedLinks} 件）／` +
-        `${SPEC_LABEL_NAME}ノード：新規 ${spec.created} 件（別名に入れた元の言葉 ${spec.aliases} 件）／` +
-        `リレーションシップ（仕様）：新規 ${spec.links} 件（登録済みのため登録しなかったもの ${spec.skipped} 件）`,
-      )
+      setResult("登録しました。" + [
+        `${H}ノード：新規 ${createdHeaders} 件`,
+        ...(targets.parts ? [
+          `${D}ノード：新規 ${detailCount.created} 件・今あるノードにプロパティの値やラベルを登録したもの ${detailCount.updated} 件`,
+          `リレーションシップ（${PART_REL}）：新規 ${createdLinks} 件`,
+        ] : []),
+        ...(toRegisterSpec ? [
+          `${SPEC_LABEL_NAME}ノード：新規 ${spec.created} 件（別名に入れた元の言葉 ${spec.aliases} 件）`,
+          `リレーションシップ（${SPEC_REL_TYPE_NAME}）：新規 ${spec.links} 件`,
+        ] : []),
+      ].join("／"))
       setCheck(null)
     } catch (e) {
       setError(`${e instanceof Error ? e.message : "登録に失敗しました"}（途中まで登録されています。もう一度抽出すると、登録済みのものは登録しません）`)
@@ -789,8 +803,8 @@ export function TableImportScreen({ active }: { active?: boolean }) {
           </div>
         </Section>
 
-        {/* 品番ノードに付けるラベル */}
-        <Section title="2. 品番ノードに付けるラベル">
+        {/* 品番ノードに付けるラベル（「AはBを構成部品に持つ」を抽出するときだけ使う） */}
+        {targets.parts && <Section title="2. 品番ノードに付けるラベル">
           <p className="mb-2 text-xs text-muted-foreground">
             部品名の中の「ラベル付与の識別テキスト」の直後の英字が記号と一致したら、その行のラベルをすべて付けます。
           </p>
@@ -859,7 +873,7 @@ export function TableImportScreen({ active }: { active?: boolean }) {
               </>
             )}
           </div>
-        </Section>
+        </Section>}
 
         {/* エクセル */}
         <Section title="3. SO部品摘要表のファイル（エクセル）を選ぶ">
@@ -873,15 +887,34 @@ export function TableImportScreen({ active }: { active?: boolean }) {
               <span key={f.file} className="text-sm text-foreground">{f.file}（シート {f.sheets.length} 枚）</span>
             ))}
           </div>
-          {/* 抽出する（抽出したあとは出さない。機種やエクセルを変えると、また出る） */}
-          {/* ファイルを選んだら、抽出の案内とボタンを出す（抽出したあとは出さない。機種やファイルを変えると、また出る） */}
+          {/* 抽出するもの。変えたら抽出結果を閉じ、抽出し直す */}
+          {tables && (
+            <div className="mt-3 space-y-1">
+              <div className="text-sm font-medium">抽出するもの</div>
+              {([
+                ["parts", `${setting.header.labelName} →「${PART_REL}」→ ${setting.detail.labelName}`],
+                ["spec", `${setting.header.labelName} →「${SPEC_REL_TYPE_NAME}」→ ${SPEC_LABEL_NAME}`],
+              ] as const).map(([k, label]) => (
+                <label key={k} className="flex items-center gap-2 text-sm">
+                  <input type="checkbox" disabled={applying} checked={targets[k]} onChange={(e) => {
+                    setTargets({ ...targets, [k]: e.target.checked })
+                    setCheck(null)
+                    setResult("")
+                    resetSpec()
+                  }} />
+                  {label}
+                </label>
+              ))}
+            </div>
+          )}
+          {/* 抽出する（抽出したあとは出さない。機種・ファイル・抽出するものを変えると、また出る） */}
           {tables && !check && (
-            <div className="mt-3 flex flex-wrap items-center gap-3 rounded-md border border-border bg-muted/40 px-3 py-2">
-              <span className="text-sm">指定したファイルから、ノードとリレーションシップを抽出します</span>
-              <Button className={cn("h-8", OFF)} onClick={extract} disabled={chosenModels.length === 0 || building}>
+            <div className="mt-3 flex flex-wrap items-center gap-3">
+              <Button className={cn("h-8", OFF)} onClick={extract} disabled={chosenModels.length === 0 || (!targets.parts && !targets.spec) || building}>
                 {building && <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />}抽出する
               </Button>
               {chosenModels.length === 0 && <span className="text-xs text-amber-700">取り込む機種を選んでください</span>}
+              {chosenModels.length > 0 && !targets.parts && !targets.spec && <span className="text-xs text-amber-700">抽出するものを選んでください</span>}
             </div>
           )}
           {error && !check && <p className="mt-2 whitespace-pre-wrap text-sm text-destructive">{error}</p>}
@@ -905,51 +938,21 @@ export function TableImportScreen({ active }: { active?: boolean }) {
                 </p>
               )}
 
-              {(sheetDups.length > 0 || rowDups.length > 0) && (
-                <div className="space-y-3 rounded-md border border-amber-400/60 bg-amber-50/60 p-3 dark:bg-amber-950/20">
-                  <div className="text-sm font-medium">重複（どれを残すかを選んでください）</div>
-                  {sheetDups.length > 0 && (
-                    <div>
-                      <div className="mb-1 text-sm">シートの重複（中身がまったく同じシート） {sheetDups.length} 件</div>
-                      <div className="space-y-2">
-                        {sheetDups.map((g) => (
-                          <div key={g.id} className="rounded-md border border-border bg-background p-2">
-                            <div className="mb-1 text-sm">{g.sheets.map((s) => `${sheetLabel(s)}（${s.rows} 行）`).join(" と ")}</div>
-                            <KeepChoice name={`sheet-${g.id}`} value={sheetChoice[g.id]}
-                              options={[...g.sheets.map((s) => ({ value: sheetKey(s), label: `${s.sheet} を残す` })), { value: KEEP_ALL, label: g.sheets.length > 2 ? "すべて残す" : "両方残す" }]}
-                              onChange={(v) => setSheetChoice({ ...sheetChoice, [g.id]: v })} />
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-                  {rowDups.length > 0 && (
-                    <div>
-                      <div className="mb-1 text-sm">行の重複（別のシートに、管理表番号・工事名・発行日が同じ SO の行がある） {rowDups.length} 件</div>
-                      <div className="space-y-2">
-                        {rowDups.map((g) => (
-                          <div key={g.id} className="rounded-md border border-border bg-background p-2">
-                            <div className="text-sm"><span className="font-medium">{g.name}</span>　{g.markerValue}　{g.suffixValue}</div>
-                            <div className="mb-1 text-xs text-muted-foreground">
-                              {g.items.map((x) => `${sheetLabel(x)} ${x.rowNumber}行目（品番 ${x.parts.length} 件）`).join(" ／ ")}
-                              　品番の並び：{g.samePart ? "同じ" : "違う"}
-                            </div>
-                            <KeepChoice name={`row-${g.id}`} value={rowChoice[g.id]}
-                              options={[...g.items.map((x) => ({ value: x.recordKey, label: `${x.sheet} ${x.rowNumber}行目 を残す` })), { value: KEEP_ALL, label: g.items.length > 2 ? "すべて残す" : "両方残す" }]}
-                              onChange={(v) => setRowChoice({ ...rowChoice, [g.id]: v })} />
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-                </div>
-              )}
+              {preview && preview.merged.length > 0 && (() => {
+                const sheetMerged = preview.merged.filter((m) => m.bySheet).length
+                const soMerged = preview.merged.length - sheetMerged
+                const parts = [
+                  ...(sheetDups.length > 0 ? [`シート ${sheetDups.length} 件（${sheetDups.map((g) => g.sheets.map((x) => x.sheet).join(" と ")).join("、")}）`] : []),
+                  ...(soMerged > 0 ? [`SO ${soMerged} 件`] : []),
+                ]
+                return parts.length > 0 && (
+                  <p className="text-sm text-muted-foreground">同じ中身のため1つにまとめたもの：{parts.join("、")}</p>
+                )
+              })()}
 
-              {undecided > 0 ? (
-                <p className="text-sm text-amber-700">重複をすべて選ぶと、登録する内容の一覧が出ます（まだ選んでいないもの {undecided} 件）。</p>
-              ) : preview && toRegister && (
+              {preview && toRegister && (
                 <>
-                  <PreviewView preview={preview} draft={setting} tab={tab} setTab={setTab}
+                  <PreviewView preview={preview} draft={setting} targets={targets} tab={tab} setTab={setTab}
                     toRegister={toRegister} skipHeaders={skipHeaders} skipDetails={skipDetails} skipLinks={skipLinks}
                     spec={{
                       view: specView, toRegister: toRegisterSpec, reading: specReading, error: specError, onRetry: retrySpec,
@@ -968,7 +971,8 @@ export function TableImportScreen({ active }: { active?: boolean }) {
                       },
                       onRename: (row, value) => {
                         const next = { ...specRenames }
-                        for (const k of row.baseKeys) next[k] = value
+                        // ノード名は一意にするので、全角・半角を揃えてから入れる
+                        for (const k of row.baseKeys) next[k] = widthFoldName(value)
                         setSpecRenames(next)
                       },
                     }}
@@ -990,16 +994,32 @@ export function TableImportScreen({ active }: { active?: boolean }) {
                       else next.add(name)
                       setSkipDetails(next)
                     }}
-                    onToggleReuse={(key, on) => {
-                      const next = new Set(reuse)
-                      if (on) next.add(key)
-                      else next.delete(key)
-                      setReuse(next)
-                    }} />
+                  />
                   {/* 登録する（一覧の一番下） */}
-                  <div className="flex items-center justify-end gap-3 border-t border-border pt-3">
+                  <div className="flex flex-wrap items-center justify-end gap-3 border-t border-border pt-3">
                     {progress && <span className="text-xs text-muted-foreground">{progress}</span>}
                     {specReading && <span className="text-xs text-muted-foreground">{SPEC_LABEL_NAME}を読み取り終わると、登録できます</span>}
+                    {/* 登録する数（選んだものだけ） */}
+                    {!progress && !specReading && (() => {
+                      const counts: [string, number][] = [
+                        [`${setting.header.labelName}ノード`, toRegister.writtenHeaders],
+                        ...(targets.parts ? [
+                          [`${setting.detail.labelName}ノード`, toRegister.writtenDetails],
+                          [`リレーションシップ（${PART_REL}）`, toRegister.links.length],
+                        ] as [string, number][] : []),
+                        ...(toRegisterSpec ? [
+                          [`${SPEC_LABEL_NAME}ノード`, toRegisterSpec.newNodes],
+                          [`リレーションシップ（${SPEC_REL_TYPE_NAME}）`, toRegisterSpec.links.length],
+                        ] as [string, number][] : []),
+                      ]
+                      return (
+                        <span className="text-sm text-muted-foreground">
+                          登録するもの：{counts.map(([label, n], i) => (
+                            <span key={label}>{i > 0 && "、"}{label} <span className="font-medium tabular-nums text-foreground">{n.toLocaleString()}</span> 件</span>
+                          ))}
+                        </span>
+                      )
+                    })()}
                     <Button variant="success" className={cn("h-9 px-4", OFF)} onClick={apply} disabled={applying || preview.check.problems.length > 0 || !!specReading}>
                       {applying && <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />}登録する
                     </Button>
@@ -1048,6 +1068,7 @@ function SpecNameInput({ row, onRename }: { row: SpecNodeRow; onRename: (row: Sp
 function PreviewView({
   preview,
   draft,
+  targets,
   tab,
   setTab,
   toRegister,
@@ -1057,27 +1078,23 @@ function PreviewView({
   onToggleLink,
   onToggleHeader,
   onToggleDetail,
-  onToggleReuse,
   spec,
 }: {
   preview: Preview
   draft: TableImportSettingBody
+  targets: Targets
   tab: Tab
   setTab: (t: Tab) => void
-  toRegister: { headers: HeaderRow[]; details: DetailRow[]; links: ImportPlan["links"]; noLink: Set<string>; writtenHeaders: number }
+  toRegister: { headers: HeaderRow[]; details: DetailRow[]; links: ImportPlan["links"]; noLink: Set<string>; writtenHeaders: number; writtenDetails: number }
   skipHeaders: Set<string>
   skipDetails: Set<string>
   skipLinks: Set<string>
   onToggleLink: (key: string, on: boolean) => void
   onToggleHeader: (recordKey: string, on: boolean) => void
   onToggleDetail: (name: string, on: boolean) => void
-  onToggleReuse: (recordKey: string, on: boolean) => void
   spec: SpecProps
 }) {
-  const { plan, check, headers, details } = preview
-  // 同じ名前のノードが既にあるもの（新しく作るか、作らずに今あるノードにつなぐかを選ぶ）
-  const existingNames = new Set(check.headerNodes.map((n) => n.name))
-  const sameName = headers.filter((h) => h.status !== "registered" && existingNames.has(h.baseName))
+  const { plan, check, headers, details, merged } = preview
   const reasons = useMemo(() => {
     const m = new Map<string, typeof plan.skippedRows>()
     for (const s of plan.skippedRows) m.set(s.reason, [...(m.get(s.reason) ?? []), s])
@@ -1111,16 +1128,17 @@ function PreviewView({
   const q = fold(query.trim())
   const fHeaders = useMemo(() => {
     const hit = (vals: string[]) => !q || vals.some((v) => fold(v).includes(q))
-    return headers.filter((h) => hit([h.name, h.sheet, ...Object.values(h.properties)]))
+    // 新しく作る SO だけを出す（前の取り込みで登録したもの・今あるノードにつなぐものは出さない）
+    return headers.filter((h) => h.status === "new" && hit([h.name, h.sheet, ...Object.values(h.properties)]))
   }, [headers, q]) // eslint-disable-line react-hooks/exhaustive-deps
   const fDetails = useMemo(() => {
     const hit = (vals: string[]) => !q || vals.some((v) => fold(v).includes(q))
-    return details.filter((d) => hit([d.name, ...Object.values(d.properties)]))
+    return details.filter((d) => d.status !== "unchanged" && hit([d.name, ...Object.values(d.properties)]))
   }, [details, q]) // eslint-disable-line react-hooks/exhaustive-deps
   const fLinks = useMemo(() => {
     const hit = (vals: string[]) => !q || vals.some((v) => fold(v).includes(q))
-    return plan.links.filter((l) => hit([headerByKey.get(l.headerKey)?.name ?? "", l.detailName]))
-  }, [plan.links, headerByKey, q]) // eslint-disable-line react-hooks/exhaustive-deps
+    return plan.links.filter((l) => !preview.registeredLinks.has(linkKey(l)) && hit([headerByKey.get(l.headerKey)?.name ?? "", l.detailName]))
+  }, [plan.links, preview.registeredLinks, headerByKey, q]) // eslint-disable-line react-hooks/exhaustive-deps
   const fSkipped = useMemo(() => {
     const hit = (vals: string[]) => !q || vals.some((v) => fold(v).includes(q))
     return shownSkipped.filter((s) => hit([s.at, s.summary]))
@@ -1128,11 +1146,13 @@ function PreviewView({
   const specNodeByKey = useMemo(() => new Map((spec.view?.nodes ?? []).map((n) => [n.key, n])), [spec.view])
   const fSpecNodes = useMemo(() => {
     const hit = (vals: string[]) => !q || vals.some((v) => fold(v).includes(q))
-    return (spec.view?.nodes ?? []).filter((n) => hit([n.name, n.input, ...n.words, n.firstText]))
+    // 今あるノードで、つながるリレーションシップがすべて登録済みのものは出さない
+    const pending = new Set((spec.view?.links ?? []).filter((l) => !l.registered).map((l) => l.nodeKey))
+    return (spec.view?.nodes ?? []).filter((n) => pending.has(n.key) && hit([n.name, n.input, ...n.words, n.firstText]))
   }, [spec.view, q]) // eslint-disable-line react-hooks/exhaustive-deps
   const fSpecLinks = useMemo(() => {
     const hit = (vals: string[]) => !q || vals.some((v) => fold(v).includes(q))
-    return (spec.view?.links ?? []).filter((l) => hit([headerByKey.get(l.headerKey)?.name ?? "", specNodeByKey.get(l.nodeKey)?.name ?? ""]))
+    return (spec.view?.links ?? []).filter((l) => !l.registered && hit([headerByKey.get(l.headerKey)?.name ?? "", specNodeByKey.get(l.nodeKey)?.name ?? ""]))
   }, [spec.view, headerByKey, specNodeByKey, q]) // eslint-disable-line react-hooks/exhaustive-deps
   const total = tab === "headers" ? fHeaders.length : tab === "details" ? fDetails.length : tab === "links" ? fLinks.length
     : tab === "specNodes" ? fSpecNodes.length : tab === "specLinks" ? fSpecLinks.length : tab === "skipped" ? fSkipped.length : 0
@@ -1162,41 +1182,8 @@ function PreviewView({
           {check.missingProps.map((m) => `${m.labelName}の「${m.name}」（${m.dataType}）`).join("、")}
         </div>
       )}
-      {sameName.length > 0 && (
-        <div className="rounded-md border border-amber-400/60 bg-amber-50 p-3 text-sm dark:bg-amber-950/30">
-          <div className="mb-1 font-medium">同じ名前の{draft.header.labelName}ノードが、プロジェクトに既にあるもの（{sameName.length} 件）</div>
-          <div className="mb-2 text-xs text-muted-foreground">
-            そのままでは、名前に値を添えて新規に登録します。「今あるノードに登録する」を選ぶと、この行の{draft.detail.labelName}とのリレーションシップ{check.recordSources.header ? "と出典" : ""}を、今あるノードに登録します（この行のプロパティは登録しません）。
-          </div>
-          <div className="space-y-1">
-            {sameName.map((h) => (
-              <label key={h.recordKey} className="flex flex-wrap items-center gap-2">
-                <input type="checkbox" disabled={skipHeaders.has(h.recordKey)} checked={h.status === "reuse"} onChange={(e) => onToggleReuse(h.recordKey, e.target.checked)} />
-                <span className="font-medium">今あるノードに登録する</span>
-                {skipHeaders.has(h.recordKey) && <span className="text-xs text-muted-foreground">（このSOノードは登録しないため、選べません）</span>}
-                <span>「{h.baseName}」</span>
-                <span className="text-xs text-muted-foreground">
-                  {draft.header.properties.map((p) => h.properties[p.property]).filter(Boolean).slice(0, 3).join("　")}　{at(h)}
-                </span>
-                {h.status === "new" && <span className="text-xs text-muted-foreground">→ いまは「{h.name}」として新規に登録します</span>}
-              </label>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {/* 登録される数 */}
-      <div className="text-sm font-medium">登録する数</div>
-      <div className="grid grid-cols-5 gap-2 md:max-w-4xl">
-        <Stat label={`${draft.header.labelName}ノード`} value={toRegister.writtenHeaders} />
-        <Stat label={`${draft.detail.labelName}ノード`} value={toRegister.details.length} />
-        <Stat label="リレーションシップ（構成部品）" value={toRegister.links.length} />
-        <Stat label={`${SPEC_LABEL_NAME}ノード`} value={spec.toRegister?.newNodes ?? 0} />
-        <Stat label="リレーションシップ（仕様）" value={spec.toRegister?.links.length ?? 0} />
-      </div>
-
       {/* SO仕様の読み取りの状態（読み取れないとき・読み取り中・失敗したとき） */}
-      {check.spec.problems.length > 0 && (
+      {targets.spec && check.spec.problems.length > 0 && (
         <div className="rounded-md border border-amber-400/60 bg-amber-50 p-3 text-sm dark:bg-amber-950/30">
           <div className="mb-1 font-medium">{SPEC_LABEL_NAME}は読み取りません（{draft.header.labelName}・{draft.detail.labelName}は、このまま登録できます）</div>
           {check.spec.problems.map((p) => <div key={p}>・{p}</div>)}
@@ -1217,14 +1204,14 @@ function PreviewView({
 
       <div className="flex gap-1 border-b border-border">
         {([
-          ["headers", `${draft.header.labelName}ノード`],
-          ["details", `${draft.detail.labelName}ノード`],
-          ["links", "リレーションシップ（構成部品）"],
-          ["specNodes", `${SPEC_LABEL_NAME}ノード`],
-          ["specLinks", "リレーションシップ（仕様）"],
-          ["skipped", "登録しない行"],
-          ["other", "対象外・そのほか"],
-        ] as const).map(([id, label]) => (
+          ["headers", `${draft.header.labelName}ノード`, true],
+          ["details", `${draft.detail.labelName}ノード`, targets.parts],
+          ["links", `リレーションシップ（${draft.relTypeName}）`, targets.parts],
+          ["specNodes", `${SPEC_LABEL_NAME}ノード`, targets.spec],
+          ["specLinks", `リレーションシップ（${SPEC_REL_TYPE_NAME}）`, targets.spec],
+          ["skipped", "登録しない行", true],
+          ["other", "対象外・そのほか", true],
+        ] as const).filter(([, , shown]) => shown).map(([id, label]) => (
           <button key={id} onClick={() => setTab(id)}
             className={cn("-mb-px border-b-2 px-3 py-1.5 text-sm", tab === id ? "border-primary text-foreground" : "border-transparent text-muted-foreground hover:text-foreground")}>
             {label}
@@ -1382,7 +1369,6 @@ function PreviewView({
                     <td className={cn(td, "min-w-48 border-l")}>
                       {startOff ? `登録しない（始点の${draft.header.labelName}ノードを登録しないため）`
                         : endOff ? `登録しない（終点の${draft.detail.labelName}ノードを登録しないため）`
-                        : h && h.status !== "new" ? "新規（同じリレーションシップが登録済みなら、登録しない）"
                         : "新規"}
                     </td>
                     <td className={cn(td, "whitespace-nowrap text-muted-foreground")}>{l.at}</td>
@@ -1397,20 +1383,19 @@ function PreviewView({
             <thead className="sticky top-0 z-10">
               <tr>
                 <th className={cn(h1, plainHead)} />
-                <th colSpan={2} className={cn(h1, regHead)}>登録する内容</th>
-                <th colSpan={6} className={cn(h1, plainHead, "border-l text-muted-foreground")}>確認用（登録しません）</th>
+                <th className={cn(h1, regHead)}>登録する内容</th>
+                <th colSpan={3} className={cn(h1, plainHead, "border-l text-muted-foreground")}>確認用（登録しません）</th>
               </tr>
               <tr>
                 <th className={cn(h2, plainHead)}>登録する</th>
-                <th className={cn(h2, regHead)}>ラベル</th><th className={cn(h2, regHead)}>ノード名</th>
-                <th className={cn(h2, plainHead, "border-l")}>状態</th><th className={cn(h2, plainHead)}>読み取り方</th>
+                <th className={cn(h2, regHead)}>ノード名</th>
+                <th className={cn(h2, plainHead, "border-l")}>状態</th>
                 <th className={cn(h2, plainHead)}>読み取った言葉</th><th className={cn(h2, plainHead)}>つながる{draft.header.labelName}</th>
-                <th className={cn(h2, plainHead)}>読み取った品目名（最初の1件）</th><th className={cn(h2, plainHead)}>ファイル上の場所（最初に出てくる行）</th>
               </tr>
             </thead>
             <tbody>
               {fSpecNodes.length === 0 && (
-                <tr><td colSpan={9} className="px-2 py-3 text-xs text-muted-foreground">
+                <tr><td colSpan={5} className="px-2 py-3 text-xs text-muted-foreground">
                   {spec.reading ? `${SPEC_LABEL_NAME}を読み取っています` : check.spec.problems.length > 0 ? `${SPEC_LABEL_NAME}は読み取りません` : "該当なし"}
                 </td></tr>
               )}
@@ -1422,7 +1407,6 @@ function PreviewView({
                     <td className={cn(td, "text-center")}>
                       <input type="checkbox" disabled={n.empty || noLink} checked={on} onChange={(e) => spec.onToggleNode(n.key, e.target.checked)} />
                     </td>
-                    <td className={cn(td, reg, "whitespace-nowrap")}>{SPEC_LABEL_NAME}</td>
                     <td className={cn(td, reg)}><SpecNameInput row={n} onRename={spec.onRename} /></td>
                     <td className={cn(td, "min-w-48 border-l")}>
                       {n.empty ? "登録しない（ノード名が空のため）"
@@ -1430,11 +1414,8 @@ function PreviewView({
                         : n.status === "existing" ? (n.aliases.length > 0 ? `今あるノード「${n.name}」につなぐ（元の言葉を別名に入れる）` : `今あるノード「${n.name}」につなぐ`)
                         : n.aliases.length > 0 ? "新規（元の言葉を別名に入れる）" : "新規"}
                     </td>
-                    <td className={cn(td, "whitespace-nowrap")}>{n.methods.map((m) => SPEC_METHOD_LABEL[m]).join("・")}</td>
                     <td className={cn(td, "whitespace-nowrap")}>{n.words.join(" ／ ")}</td>
                     <td className={cn(td, "tabular-nums")}>{n.soCount}</td>
-                    <td className={cn(td, "min-w-56 text-muted-foreground")}>{n.firstText}</td>
-                    <td className={cn(td, "whitespace-nowrap text-muted-foreground")}>{n.firstAt}</td>
                   </tr>
                 )
               }} />
@@ -1524,10 +1505,10 @@ function PreviewView({
         {tab === "other" && (
           <div className="space-y-4 p-3 text-sm">
             <div>
-              <div className="mb-1 font-medium">重複で外したシート・行</div>
-              {plan.excludedSheets.length === 0 && plan.excludedRowCount === 0 && <div className="text-muted-foreground">ありません</div>}
-              {plan.excludedSheets.map((s) => <div key={s.file + s.sheet}>シート：{s.file}／{s.sheet}</div>)}
-              {plan.excludedRowCount > 0 && <div>行：{plan.excludedRowCount} 行</div>}
+              <div className="mb-1 font-medium">同じ中身のため1つにまとめた SO（管理表番号・工事名・発行日が同じ）</div>
+              {merged.length === 0 ? <div className="text-muted-foreground">ありません</div> : merged.map((m, i) => (
+                <div key={i}>{m.name}　{m.markerValue}　{m.suffixValue}<span className="text-muted-foreground">　{m.sheets.map((x) => x.sheet).join(" ／ ")}</span></div>
+              ))}
             </div>
             <div>
               <div className="mb-1 font-medium">取り込む機種に当たらない行（管理表番号の先頭2文字ごと）</div>

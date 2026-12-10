@@ -204,12 +204,26 @@ export async function POST(request: NextRequest) {
           .fetchAll()
         spec.links = rels
       }
+      // 登録済みの「AはBを構成部品に持つ」。画面は、登録済みのものを出さず、数えない
+      let partLinks: { startNodeId: string; endNodeId: string }[] = []
+      if (schema.relType) {
+        const relC = await getContainer(CONTAINERS.relationships)
+        const { resources } = await relC.items
+          .query<{ startNodeId: string; endNodeId: string }>({
+            query: "SELECT c.startNodeId, c.endNodeId FROM c WHERE c.projectId = @p AND c.relTypeId = @t",
+            parameters: [{ name: "@p", value: projectId }, { name: "@t", value: schema.relType.id }],
+          })
+          .fetchAll()
+        partLinks = resources
+      }
       return NextResponse.json({
         spec,
+        partLinks,
         problems: schema.problems,
         missingProps: schema.missingProps,
         headerNames: headers.map((n) => n.name),
-        headerNodes: headers.map((n) => ({ id: n.id, name: n.name, recordSources: recordsSources(n, recLabels) })),
+        // properties：同じ管理表番号・工事名・発行日の SO があるかを画面で見分けるのに使う
+        headerNodes: headers.map((n) => ({ id: n.id, name: n.name, properties: n.properties ?? {}, recordSources: recordsSources(n, recLabels) })),
         // 記録が残っていても、ノードが消されていれば登録済みとはみなさない
         records: records.filter((r) => headerIds.has(r.nodeId)),
         details: details.map((n) => ({ id: n.id, name: n.name, labelIds: n.labelIds ?? [], properties: n.properties ?? {}, recordSources: recordsSources(n, recLabels) })),
@@ -239,7 +253,8 @@ export async function POST(request: NextRequest) {
         for (const w of got?.words ?? []) {
           // LLM が読んだ言葉も、登録済みの名前・別名と同じならそのノードの名前にする
           const hit = index.get(specKey(stripSpecSuffix(w)))
-          const name = hit ? hit.node.name : stripSpecSuffix(w)
+          // 新しい名前は、半角カナを全角に・全角の英数字を半角に揃える（書き方の違いだけを揃える。言い換えはしない）
+          const name = hit ? hit.node.name : widthFoldName(stripSpecSuffix(w)).trim()
           if (!reads.some((r) => specKey(r.name) === specKey(name))) reads.push({ word: w, name, method: "llm" })
         }
         return { text: m.text, reads, rejected: got?.rejected ?? [] }
@@ -265,7 +280,7 @@ export async function POST(request: NextRequest) {
       const now = new Date().toISOString()
       // 名前の重なりを見ながら決めるので、1件ずつ順に作る
       for (const item of items) {
-        const name = (item.name ?? "").trim()
+        const name = widthFoldName(item.name ?? "").trim()
         if (!name) continue
         let nodeId = index.get(specKey(name))
         let created = false

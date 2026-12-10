@@ -9,6 +9,7 @@
 
 import {
   type ImportPlan,
+  type PlannedHeader,
   type ReadTables,
   type SheetRef,
   type TableImportSettingBody,
@@ -163,69 +164,68 @@ export function findSheetDuplicates(tables: ReadTables): SheetDuplicate[] {
     })
 }
 
-// 行の重複：別のシートに、管理表番号・工事名・発行日がすべて同じ SO の行があるもの
-export type RowDuplicateItem = {
-  recordKey: string
-  file: string
-  sheet: string
-  rowNumber: number
-  // その SO の行に続く品番（品目番号）
-  parts: string[]
-}
-export type RowDuplicate = {
-  id: string
+// 同じ SO のまとめ：別のシートに、管理表番号・工事名・発行日が同じ SO の行があれば、1つの SO として登録する（人には選ばせない）
+//   同じシートの中で同じ SO が何度目に出てきたか（recordKey の末尾）も揃っているものを同じとみなす。
+//   残す行（代表）：前の取り込みで登録した行があればそれ、なければ最初の行。
+//   プロパティ：値が食い違うもの（シート名から取る担当者など）は、出てきた順に「／」でつなぐ。
+//   品番：まとめた行すべての品番を、代表の SO につなぐ（同じ品番は1回だけ）。
+export type MergedSo = {
   name: string
   markerValue: string
   suffixValue: string
-  items: RowDuplicateItem[]
-  // 品番の並びがすべて同じか
-  samePart: boolean
+  sheets: SheetRef[]
+  // まとめた行がすべて、中身がまったく同じシートの組の中にあるか（シートの重複で説明がつくもの）
+  bySheet: boolean
 }
 
-// plan はシートの重複で外すシートを除いて作ったもの。sameGroup はシートの重複で同じ組にあるシート（その間の重なりは行の重複に出さない）
-export function findRowDuplicates(plan: ImportPlan, sheetGroups: SheetDuplicate[]): RowDuplicate[] {
+export function mergeSameSos(
+  plan: ImportPlan,
+  recorded: Set<string>,
+  sheetGroups: SheetDuplicate[],
+): { plan: ImportPlan; merged: MergedSo[] } {
   const groupOf = new Map<string, string>()
   for (const g of sheetGroups) for (const s of g.sheets) groupOf.set(sheetKey(s), g.id)
-  const parts = new Map<string, string[]>()
-  for (const l of plan.links) parts.set(l.headerKey, [...(parts.get(l.headerKey) ?? []), l.detailName])
-  const byKey = new Map<string, typeof plan.headers>()
+  const occurrence = (h: PlannedHeader) => h.recordKey.slice(h.recordKey.lastIndexOf("\u0000") + 1)
+  const byKey = new Map<string, PlannedHeader[]>()
   for (const h of plan.headers) {
-    const k = [h.baseName, h.markerValue, h.suffixValue].join("\u0000")
+    const k = [h.baseName, h.markerValue, h.suffixValue, occurrence(h)].join("\u0000")
     byKey.set(k, [...(byKey.get(k) ?? []), h])
   }
-  const out: RowDuplicate[] = []
-  for (const [k, hs] of byKey) {
-    const classes = new Set(hs.map((h) => groupOf.get(sheetKey(h)) ?? sheetKey(h)))
-    if (classes.size < 2) continue
-    const items = hs.map((h) => ({ recordKey: h.recordKey, file: h.file, sheet: h.sheet, rowNumber: h.rowNumber, parts: parts.get(h.recordKey) ?? [] }))
-    const first = items[0].parts.join("\u0000")
-    out.push({
-      id: k,
-      name: hs[0].baseName,
-      markerValue: hs[0].markerValue,
-      suffixValue: hs[0].suffixValue,
-      items,
-      samePart: items.every((x) => x.parts.join("\u0000") === first),
+  const repOf = new Map<string, string>()
+  const headers: PlannedHeader[] = []
+  const merged: MergedSo[] = []
+  for (const hs of byKey.values()) {
+    if (hs.length === 1) {
+      headers.push(hs[0])
+      continue
+    }
+    const rep = hs.find((h) => recorded.has(h.recordKey)) ?? hs[0]
+    const properties: Record<string, string> = {}
+    for (const key of new Set(hs.flatMap((h) => Object.keys(h.properties)))) {
+      const values = [...new Set(hs.map((h) => (h.properties[key] ?? "").trim()).filter(Boolean))]
+      if (values.length > 0) properties[key] = values.join("／")
+    }
+    headers.push({ ...rep, properties })
+    for (const h of hs) repOf.set(h.recordKey, rep.recordKey)
+    const groups = new Set(hs.map((h) => groupOf.get(sheetKey(h))))
+    merged.push({
+      name: rep.baseName,
+      markerValue: rep.markerValue,
+      suffixValue: rep.suffixValue,
+      sheets: hs.map(({ file, sheet }) => ({ file, sheet })),
+      bySheet: groups.size === 1 && !groups.has(undefined),
     })
   }
-  return out
-}
-
-// 選んだ結果から、外すシート・外す SO の行を決める。choice は「残すもの」（sheetKey／recordKey）か "all"（すべて残す）
-export const KEEP_ALL = "all"
-
-export function excludedSheets(groups: SheetDuplicate[], choice: Record<string, string>): SheetRef[] {
-  return groups.flatMap((g) => {
-    const c = choice[g.id]
-    if (!c || c === KEEP_ALL) return []
-    return g.sheets.filter((s) => sheetKey(s) !== c).map(({ file, sheet }) => ({ file, sheet }))
+  // 元の並び（エクセルの順）を保つ
+  const order = new Map(plan.headers.map((h, i) => [h.recordKey, i]))
+  headers.sort((a, b) => order.get(a.recordKey)! - order.get(b.recordKey)!)
+  const seen = new Set<string>()
+  const links = plan.links.flatMap((l) => {
+    const headerKey = repOf.get(l.headerKey) ?? l.headerKey
+    const k = headerKey + "\u0000" + l.detailName
+    if (seen.has(k)) return []
+    seen.add(k)
+    return [{ ...l, headerKey }]
   })
-}
-
-export function excludedHeaderKeys(groups: RowDuplicate[], choice: Record<string, string>): string[] {
-  return groups.flatMap((g) => {
-    const c = choice[g.id]
-    if (!c || c === KEEP_ALL) return []
-    return g.items.filter((x) => x.recordKey !== c).map((x) => x.recordKey)
-  })
+  return { plan: { ...plan, headers, links }, merged }
 }
