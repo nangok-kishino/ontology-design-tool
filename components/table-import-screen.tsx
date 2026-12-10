@@ -997,16 +997,14 @@ export function TableImportScreen({ active }: { active?: boolean }) {
                     spec={{
                       view: specView, toRegister: toRegisterSpec, reading: specReading, error: specError, onRetry: retrySpec,
                       skipNodes: skipSpecNodes, skipLinks: skipSpecLinks,
-                      onToggleNode: (key, on) => {
+                      onToggleNode: (keys, on) => {
                         const next = new Set(skipSpecNodes)
-                        if (on) next.delete(key)
-                        else next.add(key)
+                        for (const k of keys) if (on) next.delete(k); else next.add(k)
                         setSkipSpecNodes(next)
                       },
-                      onToggleLink: (key, on) => {
+                      onToggleLink: (keys, on) => {
                         const next = new Set(skipSpecLinks)
-                        if (on) next.delete(key)
-                        else next.add(key)
+                        for (const k of keys) if (on) next.delete(k); else next.add(k)
                         setSkipSpecLinks(next)
                       },
                       onRename: (row, value) => {
@@ -1016,22 +1014,19 @@ export function TableImportScreen({ active }: { active?: boolean }) {
                         setSpecRenames(next)
                       },
                     }}
-                    onToggleLink={(key, on) => {
+                    onToggleLink={(keys, on) => {
                       const next = new Set(skipLinks)
-                      if (on) next.delete(key)
-                      else next.add(key)
+                      for (const k of keys) if (on) next.delete(k); else next.add(k)
                       setSkipLinks(next)
                     }}
-                    onToggleHeader={(key, on) => {
+                    onToggleHeader={(keys, on) => {
                       const next = new Set(skipHeaders)
-                      if (on) next.delete(key)
-                      else next.add(key)
+                      for (const k of keys) if (on) next.delete(k); else next.add(k)
                       setSkipHeaders(next)
                     }}
-                    onToggleDetail={(name, on) => {
+                    onToggleDetail={(names, on) => {
                       const next = new Set(skipDetails)
-                      if (on) next.delete(name)
-                      else next.add(name)
+                      for (const k of names) if (on) next.delete(k); else next.add(k)
                       setSkipDetails(next)
                     }}
                   />
@@ -1088,8 +1083,8 @@ type SpecProps = {
   onRetry: () => void
   skipNodes: Set<string>
   skipLinks: Set<string>
-  onToggleNode: (key: string, on: boolean) => void
-  onToggleLink: (key: string, on: boolean) => void
+  onToggleNode: (keys: string[], on: boolean) => void
+  onToggleLink: (keys: string[], on: boolean) => void
   onRename: (row: SpecNodeRow, value: string) => void
 }
 
@@ -1129,9 +1124,9 @@ function PreviewView({
   skipHeaders: Set<string>
   skipDetails: Set<string>
   skipLinks: Set<string>
-  onToggleLink: (key: string, on: boolean) => void
-  onToggleHeader: (recordKey: string, on: boolean) => void
-  onToggleDetail: (name: string, on: boolean) => void
+  onToggleLink: (keys: string[], on: boolean) => void
+  onToggleHeader: (recordKeys: string[], on: boolean) => void
+  onToggleDetail: (names: string[], on: boolean) => void
   spec: SpecProps
 }) {
   const { plan, check, headers, details, merged } = preview
@@ -1197,6 +1192,33 @@ function PreviewView({
   const total = tab === "headers" ? fHeaders.length : tab === "details" ? fDetails.length : tab === "links" ? fLinks.length
     : tab === "specNodes" ? fSpecNodes.length : tab === "specLinks" ? fSpecLinks.length : tab === "skipped" ? fSkipped.length : 0
   const pageOf = <T,>(xs: T[]) => xs.slice(page * PAGE, (page + 1) * PAGE)
+
+  // 見出しのチェックボックスでまとめて付け外しする対象：絞り込んだ行（全ページ）のうち、付け外しできるもの
+  const bulk = useMemo(() => {
+    const headerKeys = fHeaders.map((h) => h.recordKey)
+    const detailKeys = fDetails.filter((d) => !toRegister.noLink.has(d.name)).map((d) => d.name)
+    const linkKeys = fLinks.filter((l) => {
+      const h = headerByKey.get(l.headerKey)
+      const startOff = !h || h.status === "registered" ? false : skipHeaders.has(l.headerKey)
+      return !startOff && !skipDetails.has(l.detailName)
+    }).map((l) => `${l.headerKey}\u0001${l.detailName}`)
+    const specNodeKeys = fSpecNodes.filter((n) => !n.empty && !spec.toRegister?.noLink.has(n.key)).map((n) => n.key)
+    const specLinkKeys = fSpecLinks.filter((l) => {
+      const h = headerByKey.get(l.headerKey)
+      const n = specNodeByKey.get(l.nodeKey)
+      const startOff = !!h && h.status !== "registered" && skipHeaders.has(l.headerKey)
+      return !l.registered && !startOff && !(!n || n.empty || spec.skipNodes.has(l.nodeKey))
+    }).map((l) => specLinkKey(l))
+    return { headerKeys, detailKeys, linkKeys, specNodeKeys, specLinkKeys }
+  }, [fHeaders, fDetails, fLinks, fSpecNodes, fSpecLinks, toRegister.noLink, headerByKey, specNodeByKey, skipHeaders, skipDetails, spec.toRegister, spec.skipNodes])
+  const allHead = (keys: string[], skip: Set<string>, onSet: (keys: string[], on: boolean) => void) => (
+    <th className={cn(h2, plainHead)}>
+      <div>登録する</div>
+      <input type="checkbox" aria-label="絞り込んだ行をすべて登録する" disabled={keys.length === 0}
+        checked={keys.length > 0 && keys.every((k) => !skip.has(k))}
+        onChange={(e) => onSet(keys, e.target.checked)} />
+    </th>
+  )
 
   // 登録する内容の列は色を付け、確認用の列（登録しない）と分ける。見出しは透けない色にする
   const reg = "bg-sky-50/70 dark:bg-sky-950/20"
@@ -1283,7 +1305,7 @@ function PreviewView({
                 <th colSpan={2} className={cn(h1, plainHead, "border-l text-muted-foreground")}>確認用（登録しません）</th>
               </tr>
               <tr>
-                <th className={cn(h2, plainHead)}>登録する</th>
+                {allHead(bulk.headerKeys, skipHeaders, onToggleHeader)}
                 <th className={cn(h2, regHead)}>ラベル</th><th className={cn(h2, regHead)}>ノード名</th>
                 {headerProps.map((p) => <th key={p} className={cn(h2, regHead)}>プロパティ「{p}」</th>)}
                 <th className={cn(h2, regHead)}>出典</th>
@@ -1296,7 +1318,7 @@ function PreviewView({
                 return (
                   <tr key={i} className={cn(!on && "opacity-50")}>
                     <td className={cn(td, "text-center")}>
-                      <input type="checkbox" disabled={h.status === "registered"} checked={on} onChange={(e) => onToggleHeader(h.recordKey, e.target.checked)} />
+                      <input type="checkbox" disabled={h.status === "registered"} checked={on} onChange={(e) => onToggleHeader([h.recordKey], e.target.checked)} />
                     </td>
                     <td className={cn(td, reg, "whitespace-nowrap")}>{draft.header.labelName}</td>
                     <td className={cn(td, reg, "whitespace-nowrap font-medium")}>{h.name}</td>
@@ -1325,7 +1347,7 @@ function PreviewView({
                 <th colSpan={2} className={cn(h1, plainHead, "border-l text-muted-foreground")}>確認用（登録しません）</th>
               </tr>
               <tr>
-                <th className={cn(h2, plainHead)}>登録する</th>
+                {allHead(bulk.detailKeys, skipDetails, onToggleDetail)}
                 <th className={cn(h2, regHead)}>ラベル</th><th className={cn(h2, regHead)}>ノード名</th>
                 {detailProps.map((p) => <th key={p} className={cn(h2, regHead)}>プロパティ「{p}」</th>)}
                 <th className={cn(h2, regHead)}>出典</th>
@@ -1339,7 +1361,7 @@ function PreviewView({
                 return (
                   <tr key={i} className={cn(!on && "opacity-50")}>
                     <td className={cn(td, "text-center")}>
-                      <input type="checkbox" disabled={noLink} checked={on} onChange={(e) => onToggleDetail(d.name, e.target.checked)} />
+                      <input type="checkbox" disabled={noLink} checked={on} onChange={(e) => onToggleDetail([d.name], e.target.checked)} />
                     </td>
                     <td className={cn(td, reg, "min-w-40")}>
                       <LabelChips names={d.labelNames} />
@@ -1378,7 +1400,7 @@ function PreviewView({
                 <th colSpan={2} className={cn(h1, plainHead, "border-l text-muted-foreground")}>確認用（登録しません）</th>
               </tr>
               <tr>
-                <th className={cn(h2, plainHead)}>登録する</th>
+                {allHead(bulk.linkKeys, skipLinks, onToggleLink)}
                 <th className={cn(h2, regHead)}>始点ノード</th><th className={cn(h2, regHead)}>リレーションシップタイプ</th><th className={cn(h2, regHead)}>終点ノード</th>
                 <th className={cn(h2, regHead)}>出典</th>
                 <th className={cn(h2, plainHead, "border-l")}>状態</th><th className={cn(h2, plainHead)}>ファイル上の場所</th>
@@ -1394,7 +1416,7 @@ function PreviewView({
                 return (
                   <tr key={i} className={cn(!on && "opacity-50")}>
                     <td className={cn(td, "text-center")}>
-                      <input type="checkbox" disabled={startOff || endOff} checked={on} onChange={(e) => onToggleLink(key, e.target.checked)} />
+                      <input type="checkbox" disabled={startOff || endOff} checked={on} onChange={(e) => onToggleLink([key], e.target.checked)} />
                     </td>
                     <td className={cn(td, reg, "whitespace-nowrap")}>
                       <span className="text-muted-foreground">{draft.header.labelName}：</span>
@@ -1427,7 +1449,7 @@ function PreviewView({
                 <th colSpan={3} className={cn(h1, plainHead, "border-l text-muted-foreground")}>確認用（登録しません）</th>
               </tr>
               <tr>
-                <th className={cn(h2, plainHead)}>登録する</th>
+                {allHead(bulk.specNodeKeys, spec.skipNodes, spec.onToggleNode)}
                 <th className={cn(h2, regHead)}>ノード名</th>
                 <th className={cn(h2, plainHead, "border-l")}>状態</th>
                 <th className={cn(h2, plainHead)}>読み取った言葉</th><th className={cn(h2, plainHead)}>つながる{draft.header.labelName}</th>
@@ -1445,7 +1467,7 @@ function PreviewView({
                 return (
                   <tr key={n.key} className={cn(!on && "opacity-50")}>
                     <td className={cn(td, "text-center")}>
-                      <input type="checkbox" disabled={n.empty || noLink} checked={on} onChange={(e) => spec.onToggleNode(n.key, e.target.checked)} />
+                      <input type="checkbox" disabled={n.empty || noLink} checked={on} onChange={(e) => spec.onToggleNode([n.key], e.target.checked)} />
                     </td>
                     <td className={cn(td, reg)}><SpecNameInput row={n} onRename={spec.onRename} /></td>
                     <td className={cn(td, "min-w-48 border-l")}>
@@ -1471,7 +1493,7 @@ function PreviewView({
                 <th colSpan={3} className={cn(h1, plainHead, "border-l text-muted-foreground")}>確認用（登録しません）</th>
               </tr>
               <tr>
-                <th className={cn(h2, plainHead)}>登録する</th>
+                {allHead(bulk.specLinkKeys, spec.skipLinks, spec.onToggleLink)}
                 <th className={cn(h2, regHead)}>始点ノード</th><th className={cn(h2, regHead)}>リレーションシップタイプ</th><th className={cn(h2, regHead)}>終点ノード</th>
                 <th className={cn(h2, regHead)}>出典</th>
                 <th className={cn(h2, plainHead, "border-l")}>状態</th><th className={cn(h2, plainHead)}>読み取り方</th><th className={cn(h2, plainHead)}>ファイル上の場所</th>
@@ -1493,7 +1515,7 @@ function PreviewView({
                 return (
                   <tr key={key} className={cn(!on && "opacity-50")}>
                     <td className={cn(td, "text-center")}>
-                      <input type="checkbox" disabled={l.registered || startOff || endOff} checked={on} onChange={(e) => spec.onToggleLink(key, e.target.checked)} />
+                      <input type="checkbox" disabled={l.registered || startOff || endOff} checked={on} onChange={(e) => spec.onToggleLink([key], e.target.checked)} />
                     </td>
                     <td className={cn(td, reg, "whitespace-nowrap")}>
                       <span className="text-muted-foreground">{draft.header.labelName}：</span>
