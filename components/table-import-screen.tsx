@@ -174,10 +174,29 @@ const LIST_LIMIT = 500
 // ─────────────────────────────────────────────
 // 小さな部品
 // ─────────────────────────────────────────────
-function Section({ title, children }: { title: string; children: React.ReactNode }) {
+// fold を渡すと、たためる区画になる。たたんだときは見出しと要約（summary）を1行で出し、「変更する」で開く。
+// fold.locked のときは開いたままにする（設定がない・保存していない変更があるなど、隠すと困るとき）
+function Section({ title, children, fold, sectionRef }: {
+  title: string
+  children: React.ReactNode
+  fold?: { open: boolean; locked: boolean; summary: string; onToggle: (open: boolean) => void }
+  sectionRef?: React.Ref<HTMLElement>
+}) {
+  if (fold && !fold.open && !fold.locked) {
+    return (
+      <section ref={sectionRef} className="flex flex-wrap items-center gap-3 rounded-lg border border-border bg-card px-4 py-3">
+        <h3 className="text-sm font-semibold text-foreground">{title}</h3>
+        <span className="min-w-0 flex-1 text-sm text-muted-foreground">{fold.summary}</span>
+        <Button variant="outline" className={cn("h-7 px-3 text-xs", OFF)} onClick={() => fold.onToggle(true)}>変更する</Button>
+      </section>
+    )
+  }
   return (
-    <section className="rounded-lg border border-border bg-card p-4">
-      <h3 className="mb-2 text-sm font-semibold text-foreground">{title}</h3>
+    <section ref={sectionRef} className="rounded-lg border border-border bg-card p-4">
+      <div className="mb-2 flex items-center gap-3">
+        <h3 className="flex-1 text-sm font-semibold text-foreground">{title}</h3>
+        {fold && !fold.locked && <Button variant="outline" className={cn("h-7 px-3 text-xs", OFF)} onClick={() => fold.onToggle(false)}>閉じる</Button>}
+      </div>
       {children}
     </section>
   )
@@ -222,6 +241,11 @@ export function TableImportScreen({ active }: { active?: boolean }) {
   const [models, setModels] = useState<ModelEntry[]>([])
   // 今回取り込む機種（先頭2文字）
   const [selected, setSelected] = useState<Set<string>>(new Set())
+  // 1（機種）と2（品番ノードに付けるラベル）を開いているか。めったに変えないので、普段はたたむ
+  const [openModels, setOpenModels] = useState(false)
+  const [openRules, setOpenRules] = useState(false)
+  // ファイルを読み込んだら、3 に表示を合わせる
+  const fileSectionRef = useRef<HTMLElement>(null)
   // 品番ノードに付けるラベルの一覧（保存してあるもの）と、編集中のもの。ラベルはプロジェクトのもの（予約ラベルを除く）
   const [savedRules, setSavedRules] = useState<PartLabelRule[]>([])
   const [rules, setRules] = useState<PartLabelRule[]>([])
@@ -324,6 +348,15 @@ export function TableImportScreen({ active }: { active?: boolean }) {
     if (code && rules.findIndex((x) => normCode(x.code) === code) < i) out.push(`${n}行目：記号「${code}」が、ほかの行と重なっています`)
     return out
   })
+  // たたんだときの要約
+  const summarize = (xs: string[]) => (xs.length > 3 ? `${xs.slice(0, 3).join("、")} ほか ${xs.length - 3} 件` : xs.join("、"))
+  const modelsSummary = chosenModels.length === 0 ? "取り込む機種が選ばれていません" : summarize(chosenModels.map((m) => {
+    const extra = [m.aliases && `別の呼び方 ${m.aliases}`, m.labelMarker && `ラベル付与の識別テキスト ${m.labelMarker}`].filter(Boolean).join("、")
+    return `${m.prefix}：${m.model}${extra ? `（${extra}）` : ""}`
+  }))
+  const rulesSummary = `記号 ${savedRules.length} 件` +
+    (savedRules.length > 0 ? `（${savedRules.slice(0, 3).map((r) => `${r.code}：${r.labelIds.map(labelName).join("・")}`).join("、")}${savedRules.length > 3 ? " ほか" : ""}）` : "")
+
   const saveRules = async () => {
     if (!projectId) return
     setError("")
@@ -504,6 +537,11 @@ export function TableImportScreen({ active }: { active?: boolean }) {
     const noLink = new Set(specView.nodes.filter((n) => !n.empty && !skipSpecNodes.has(n.key) && !linked.has(n.key)).map((n) => n.key))
     return { nodes, links, noLink, newNodes: nodes.filter((n) => n.status === "new").length }
   }, [specView, toRegister, skipSpecNodes, skipSpecLinks])
+
+  // ファイルを読み込んだら、3（抽出するもの・抽出する）が見える位置に表示を合わせる（ページの長さが変わっても位置が飛ばないように）
+  useEffect(() => {
+    if (files.length > 0) fileSectionRef.current?.scrollIntoView({ block: "start" })
+  }, [files])
 
   const onFiles = async (list: FileList | null) => {
     if (!list || list.length === 0) return
@@ -726,7 +764,8 @@ export function TableImportScreen({ active }: { active?: boolean }) {
       <TopBar group="データ取り込み" title="SO部品摘要表の取り込み" />
       <div className="flex-1 space-y-4 overflow-y-auto p-6">
         {/* 機種 */}
-        <Section title="1. 取り込む機種を選ぶ">
+        <Section title="1. 取り込む機種を選ぶ"
+          fold={{ open: openModels, locked: chosenModels.length === 0 || modelsDirty, summary: modelsSummary, onToggle: setOpenModels }}>
           <p className="mb-2 text-xs text-muted-foreground">
             管理表番号の先頭{MODEL_PREFIX_LENGTH}文字で機種を見分けます。機種名と別の呼び方は「／」でつないで、SOノードのプロパティ「対象機種」に入ります。ラベル付与の識別テキストは、品番ノードに付けるラベルを決めるのに使います。チェックを付けた機種の行だけを取り込みます。
           </p>
@@ -804,7 +843,8 @@ export function TableImportScreen({ active }: { active?: boolean }) {
         </Section>
 
         {/* 品番ノードに付けるラベル（「AはBを構成部品に持つ」を抽出するときだけ使う） */}
-        {targets.parts && <Section title="2. 品番ノードに付けるラベル">
+        {targets.parts && <Section title="2. 品番ノードに付けるラベル"
+          fold={{ open: openRules, locked: savedRules.length === 0 || rulesDirty, summary: rulesSummary, onToggle: setOpenRules }}>
           <p className="mb-2 text-xs text-muted-foreground">
             部品名の中の「ラベル付与の識別テキスト」の直後の英字が記号と一致したら、その行のラベルをすべて付けます。
           </p>
@@ -876,7 +916,7 @@ export function TableImportScreen({ active }: { active?: boolean }) {
         </Section>}
 
         {/* エクセル */}
-        <Section title="3. SO部品摘要表のファイル（エクセル）を選ぶ">
+        <Section title="3. SO部品摘要表のファイル（エクセル）を選ぶ" sectionRef={fileSectionRef}>
           <div className="flex flex-wrap items-center gap-3">
             <label className={cn(buttonVariants({ variant: "outline" }), "h-8 cursor-pointer gap-1.5 shadow-sm")}>
               <FileSpreadsheet className="h-4 w-4" />ファイルを選ぶ（.xlsx・複数可）
