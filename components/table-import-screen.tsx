@@ -1,9 +1,9 @@
 "use client"
 
 // SO部品摘要表の取り込み：エクセルから SO・品番のノードと、そのあいだのリレーションシップをまとめて作る。
-//   1) 取り込む機種を選ぶ（管理表番号の先頭2文字 → 機種名。一覧はプロジェクトに保存する）
-//   2) エクセルを選ぶ
-//   3) 抽出する
+//   1) 取り込む機種を選ぶ（管理表番号の先頭2文字 → 機種名・別の呼び方・ラベル付与の識別テキスト。一覧はプロジェクトに保存する）
+//   2) 品番ノードに付けるラベルを決める（記号 → 付与するラベル。全機種で1つ。一覧はプロジェクトに保存する）
+//   3) エクセルを選ぶ。抽出する
 //   4) 抽出結果を確かめる。重複（シートの重複・行の重複）があれば、どれを残すかを選ぶ（取り込むたびに選ぶ。保存しない）。
 //      登録しないノードはチェックを外す。一番下の「登録する」で登録する
 // 読み方は lib/so-parts-import.ts に固定してある。組み立ては lib/table-import.ts。
@@ -16,6 +16,10 @@ import { TopBar } from "@/components/top-bar"
 import { cn } from "@/lib/utils"
 import { useProject } from "@/app/project-context"
 import { readXlsx } from "@/lib/xlsx-read"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { LabelChip, LabelChips } from "@/components/label-chip"
+import { sortByOrder } from "@/lib/organize"
+import type { Label } from "@/lib/graph-types"
 import {
   TRUE_VALUE,
   at,
@@ -35,14 +39,19 @@ import {
 import {
   KEEP_ALL,
   MODEL_PREFIX_LENGTH,
+  cleanLabelRules,
   cleanModels,
   excludedHeaderKeys,
   excludedSheets,
   findRowDuplicates,
   findSheetDuplicates,
   sheetKey,
+  labelMarkers,
+  normCode,
+  partLabels,
   soPartsSetting,
   type ModelEntry,
+  type PartLabelRule,
 } from "@/lib/so-parts-import"
 
 type CheckResult = {
@@ -52,7 +61,7 @@ type CheckResult = {
   // recordSources：そのノードのラベルの「出典を記録する」がオンか（オンのノードにだけ出典を足す）
   headerNodes: { id: string; name: string; recordSources: boolean }[]
   records: { recordKey: string; nodeId: string }[]
-  details: { id: string; name: string; properties: Record<string, string>; recordSources: boolean }[]
+  details: { id: string; name: string; labelIds: string[]; properties: Record<string, string>; recordSources: boolean }[]
   // 始点・終点のラベルの、ノード名の制約（半角の英数字・記号だけ）
   codeName: CodeNameRules
   // 始点・終点のラベルの「出典を記録する」（新しく作るノードに出典を足すか）
@@ -77,7 +86,18 @@ function resolveHeaders(plan: ImportPlan, check: CheckResult, reuse: Set<string>
     return { ...h, status: "new", name, recordSources: check.recordSources.header }
   })
 }
-type DetailRow = PlannedDetail & { status: "new" | "updated" | "unchanged"; properties: Record<string, string>; recordSources: boolean }
+// labelNames：登録後に付いているラベル（今あるノードは、付いているラベルに足りないものを足した結果）
+// addedLabels：部品名から求めて新しく足すラベル。changedProps：プロパティの値が変わるか
+// unmatched：部品名の「ラベル付与の識別テキスト」の直後の英字のうち、記号の一覧にないもの
+type DetailRow = PlannedDetail & {
+  status: "new" | "updated" | "unchanged"
+  properties: Record<string, string>
+  recordSources: boolean
+  labelNames: string[]
+  addedLabels: string[]
+  changedProps: boolean
+  unmatched: string[]
+}
 
 type Preview = {
   plan: ImportPlan
@@ -158,6 +178,10 @@ export function TableImportScreen({ active }: { active?: boolean }) {
   const [models, setModels] = useState<ModelEntry[]>([])
   // 今回取り込む機種（先頭2文字）
   const [selected, setSelected] = useState<Set<string>>(new Set())
+  // 品番ノードに付けるラベルの一覧（保存してあるもの）と、編集中のもの。ラベルはプロジェクトのもの（予約ラベルを除く）
+  const [savedRules, setSavedRules] = useState<PartLabelRule[]>([])
+  const [rules, setRules] = useState<PartLabelRule[]>([])
+  const [labels, setLabels] = useState<Label[]>([])
   const [files, setFiles] = useState<TableFile[]>([])
   const [reading, setReading] = useState(false)
   // 重複で残すもの（重複ごと。保存しない）
@@ -180,11 +204,19 @@ export function TableImportScreen({ active }: { active?: boolean }) {
 
   const load = useCallback(async () => {
     if (!projectId) return
-    const json = await fetch(`/api/table-imports?projectId=${projectId}`).then((r) => r.json())
+    const [json, ruleJson, labelJson] = await Promise.all([
+      fetch(`/api/table-imports?projectId=${projectId}`).then((r) => r.json()),
+      fetch(`/api/table-imports/label-rules?projectId=${projectId}`).then((r) => r.json()),
+      fetch(`/api/labels?projectId=${projectId}`).then((r) => r.json()),
+    ])
     const list = cleanModels(json?.models)
     setSavedModels(list)
     setModels(list)
     setSelected(new Set(list.map((m) => m.prefix)))
+    const ruleList = cleanLabelRules(ruleJson?.rules)
+    setSavedRules(ruleList)
+    setRules(ruleList)
+    setLabels(sortByOrder((Array.isArray(labelJson) ? labelJson : []).filter((l: Label) => !l.system)))
   }, [projectId])
 
   // 機種の一覧は、プロジェクトごとに一度だけ読む（ほかのメニューと行き来しても、選んだ機種や入力中の内容を戻さない）
@@ -206,8 +238,8 @@ export function TableImportScreen({ active }: { active?: boolean }) {
     setReuse(new Set())
   }, [projectId])
 
-  const trimmedModels = models.map((m) => ({ prefix: m.prefix.trim(), model: m.model.trim() }))
-  const modelsDirty = JSON.stringify(trimmedModels) !== JSON.stringify(savedModels)
+  const trimmedModels = models.map((m) => ({ prefix: m.prefix.trim(), model: m.model.trim(), aliases: m.aliases.trim(), labelMarker: m.labelMarker.trim() }))
+  const modelsDirty = JSON.stringify(cleanModels(trimmedModels)) !== JSON.stringify(savedModels) || trimmedModels.length !== savedModels.length
   // 入力の誤り（黙って捨てずに、保存の前に知らせる）
   const modelProblems = trimmedModels.flatMap((m, i) => {
     const out: string[] = []
@@ -218,6 +250,37 @@ export function TableImportScreen({ active }: { active?: boolean }) {
     return out
   })
   const chosenModels = useMemo(() => savedModels.filter((m) => selected.has(m.prefix)), [savedModels, selected])
+
+  // 品番ノードに付けるラベルの一覧：入力の誤り（黙って捨てずに、保存の前に知らせる）
+  const labelName = useMemo(() => {
+    const m = new Map(labels.map((l) => [l.id, l.name]))
+    return (id: string) => m.get(id) ?? "（消されたラベル）"
+  }, [labels])
+  const rulesDirty = JSON.stringify(rules.map((r) => ({ code: normCode(r.code), labelIds: r.labelIds }))) !== JSON.stringify(savedRules)
+  const ruleProblems = rules.flatMap((r, i) => {
+    const out: string[] = []
+    const n = i + 1
+    const code = normCode(r.code)
+    if (!code) out.push(`${n}行目：記号を入れてください`)
+    else if (!/^[A-Za-z]+$/.test(code)) out.push(`${n}行目：記号は英字だけで入れてください`)
+    if (r.labelIds.length === 0) out.push(`${n}行目：付与するラベルを1つ以上選んでください`)
+    if (code && rules.findIndex((x) => normCode(x.code) === code) < i) out.push(`${n}行目：記号「${code}」が、ほかの行と重なっています`)
+    return out
+  })
+  const saveRules = async () => {
+    if (!projectId) return
+    setError("")
+    const res = await fetch("/api/table-imports/label-rules", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ projectId, rules: cleanLabelRules(rules) }),
+    })
+    const json = await res.json()
+    if (!res.ok) { setError(json.error ?? "保存に失敗しました"); return }
+    const list = cleanLabelRules(json.rules)
+    setSavedRules(list)
+    setRules(list)
+  }
   const setting = useMemo(() => soPartsSetting(chosenModels), [chosenModels])
 
   const saveModels = async () => {
@@ -265,18 +328,34 @@ export function TableImportScreen({ active }: { active?: boolean }) {
     const plan = buildPlan(s, tables, check.codeName)
     const headers = resolveHeaders(plan, check, reuse)
     const existing = new Map(check.details.map((d) => [d.name, d]))
+    // 品番ノードに付けるラベル（保存してある一覧で決める。登録のときもサーバが同じ一覧で決める）
+    const markers = labelMarkers(chosenModels)
+    const known = new Set(labels.map((l) => l.id))
+    const detailLabelName = s.detail.labelName
     const details: DetailRow[] = plan.details.map((d) => {
       const e = existing.get(d.name)
       const properties = detailProperties(d, s.detail, e?.properties)
+      const found = partLabels(properties["部品名"] ?? "", markers, savedRules)
+      const ids = found.labelIds.filter((id) => known.has(id))
+      const before = e ? e.labelIds : []
+      const addedLabels = ids.filter((id) => !before.includes(id)).map(labelName)
+      const labelNames = e
+        ? [...before.map(labelName), ...addedLabels]
+        : [detailLabelName, ...ids.map(labelName).filter((n) => n !== detailLabelName)]
+      const changedProps = !e || !sameProperties(e.properties, properties)
       return {
         ...d,
         properties,
-        status: !e ? "new" : sameProperties(e.properties, properties) ? "unchanged" : "updated",
+        status: !e ? "new" : !changedProps && addedLabels.length === 0 ? "unchanged" : "updated",
         recordSources: e ? e.recordSources : check.recordSources.detail,
+        labelNames,
+        addedLabels: e ? addedLabels : [],
+        changedProps,
+        unmatched: found.unmatched,
       }
     })
     return { plan, check, headers, details }
-  }, [check, tables, undecided, chosenModels, exSheets, rowDups, rowChoice, reuse])
+  }, [check, tables, undecided, chosenModels, exSheets, rowDups, rowChoice, reuse, savedRules, labels, labelName])
 
   // 登録するもの（チェックを外したもの・登録済みのものを除く）
   const toRegister = useMemo(() => {
@@ -418,7 +497,7 @@ export function TableImportScreen({ active }: { active?: boolean }) {
       }
       setResult(
         `登録しました。${H}ノード：新規 ${createdHeaders} 件（今あるノードに登録したもの ${reusedHeaders} 件、前の取り込みで登録済みのため登録しなかったもの ${p.headers.length - createdHeaders - reusedHeaders} 件）／` +
-        `${D}ノード：新規 ${detailCount.created} 件・今あるノードにプロパティの値を登録したもの ${detailCount.updated} 件／` +
+        `${D}ノード：新規 ${detailCount.created} 件・今あるノードにプロパティの値やラベルを登録したもの ${detailCount.updated} 件／` +
         `リレーションシップ：新規 ${createdLinks} 件（登録済みのため登録しなかったもの ${skippedLinks} 件）`,
       )
       setCheck(null)
@@ -441,7 +520,7 @@ export function TableImportScreen({ active }: { active?: boolean }) {
         {/* 機種 */}
         <Section title="1. 取り込む機種を選ぶ">
           <p className="mb-2 text-xs text-muted-foreground">
-            管理表番号の先頭{MODEL_PREFIX_LENGTH}文字で機種を見分けます。機種名はSOノードのプロパティ「対象機種」に入ります。チェックを付けた機種の行だけを取り込みます。
+            管理表番号の先頭{MODEL_PREFIX_LENGTH}文字で機種を見分けます。機種名と別の呼び方は「／」でつないで、SOノードのプロパティ「対象機種」に入ります。ラベル付与の識別テキストは、品番ノードに付けるラベルを決めるのに使います。チェックを付けた機種の行だけを取り込みます。
           </p>
           <table className="text-sm">
             <thead>
@@ -449,6 +528,8 @@ export function TableImportScreen({ active }: { active?: boolean }) {
                 <th className="px-1 pb-1 font-medium">今回取り込む</th>
                 <th className="px-1 pb-1 font-medium">管理表番号の先頭{MODEL_PREFIX_LENGTH}文字</th>
                 <th className="px-1 pb-1 font-medium">機種名</th>
+                <th className="px-1 pb-1 font-medium">別の呼び方</th>
+                <th className="px-1 pb-1 font-medium">ラベル付与の識別テキスト</th>
                 <th />
               </tr>
             </thead>
@@ -476,6 +557,14 @@ export function TableImportScreen({ active }: { active?: boolean }) {
                         onChange={(e) => setModels(models.map((x, j) => (j === i ? { ...x, model: e.target.value } : x)))} />
                     </td>
                     <td className="px-1 py-0.5">
+                      <Input className="h-8 w-40" value={m.aliases} placeholder="複数は「／」で区切る"
+                        onChange={(e) => setModels(models.map((x, j) => (j === i ? { ...x, aliases: e.target.value } : x)))} />
+                    </td>
+                    <td className="px-1 py-0.5">
+                      <Input className="h-8 w-40" value={m.labelMarker}
+                        onChange={(e) => setModels(models.map((x, j) => (j === i ? { ...x, labelMarker: e.target.value } : x)))} />
+                    </td>
+                    <td className="px-1 py-0.5">
                       <Button size="icon" variant="ghost" className="h-8 w-8" aria-label="この機種を消す"
                         onClick={() => setModels(models.filter((_, j) => j !== i))}>
                         <X className="h-4 w-4" />
@@ -490,7 +579,7 @@ export function TableImportScreen({ active }: { active?: boolean }) {
             <ul className="mt-1 space-y-0.5 text-xs text-destructive">{modelProblems.map((p) => <li key={p}>{p}</li>)}</ul>
           )}
           <div className="mt-2 flex items-center gap-2">
-            <Button variant="outline" className="h-8 gap-1.5 shadow-sm" onClick={() => setModels([...models, { prefix: "", model: "" }])}>
+            <Button variant="outline" className="h-8 gap-1.5 shadow-sm" onClick={() => setModels([...models, { prefix: "", model: "", aliases: "", labelMarker: "" }])}>
               <Plus className="h-3.5 w-3.5" />機種を足す
             </Button>
             {modelsDirty && (
@@ -506,8 +595,80 @@ export function TableImportScreen({ active }: { active?: boolean }) {
           </div>
         </Section>
 
+        {/* 品番ノードに付けるラベル */}
+        <Section title="2. 品番ノードに付けるラベル">
+          <p className="mb-2 text-xs text-muted-foreground">
+            部品名の中の「ラベル付与の識別テキスト」の直後の英字が記号と一致したら、その行のラベルをすべて付けます。
+          </p>
+          {rules.length > 0 && (
+            <table className="text-sm">
+              <thead>
+                <tr className="text-left text-xs text-muted-foreground">
+                  <th className="px-1 pb-1 font-medium">記号</th>
+                  <th className="px-1 pb-1 font-medium">付与するラベル</th>
+                  <th />
+                </tr>
+              </thead>
+              <tbody>
+                {rules.map((r, i) => (
+                  <tr key={i}>
+                    <td className="px-1 py-1 align-top">
+                      <Input className="h-8 w-24" value={r.code}
+                        onChange={(e) => setRules(rules.map((x, j) => (j === i ? { ...x, code: e.target.value } : x)))} />
+                    </td>
+                    <td className="px-1 py-1 align-top">
+                      <div className="flex min-h-8 flex-wrap items-center gap-1.5">
+                        {r.labelIds.map((id) => (
+                          <LabelChip key={id} name={labelName(id)}
+                            onRemove={() => setRules(rules.map((x, j) => (j === i ? { ...x, labelIds: x.labelIds.filter((v) => v !== id) } : x)))} />
+                        ))}
+                        <Select value="" onValueChange={(v) => {
+                          if (v) setRules(rules.map((x, j) => (j === i && !x.labelIds.includes(v) ? { ...x, labelIds: [...x.labelIds, v] } : x)))
+                        }}>
+                          <SelectTrigger className="h-7 w-auto gap-1 border-dashed px-2 text-xs">
+                            <SelectValue><span className="flex items-center gap-1"><Plus className="h-3 w-3" />ラベルを追加</span></SelectValue>
+                          </SelectTrigger>
+                          <SelectContent className="max-h-72">
+                            {labels.filter((l) => !r.labelIds.includes(l.id)).map((l) => (
+                              <SelectItem key={l.id} value={l.id}>{l.name}</SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                      </div>
+                    </td>
+                    <td className="px-1 py-1 align-top">
+                      <Button size="icon" variant="ghost" className="h-8 w-8" aria-label="この記号を消す"
+                        onClick={() => setRules(rules.filter((_, j) => j !== i))}>
+                        <X className="h-4 w-4" />
+                      </Button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+          {rulesDirty && ruleProblems.length > 0 && (
+            <ul className="mt-1 space-y-0.5 text-xs text-destructive">{ruleProblems.map((p) => <li key={p}>{p}</li>)}</ul>
+          )}
+          <div className="mt-2 flex items-center gap-2">
+            <Button variant="outline" className="h-8 gap-1.5 shadow-sm" onClick={() => setRules([...rules, { code: "", labelIds: [] }])}>
+              <Plus className="h-3.5 w-3.5" />記号を足す
+            </Button>
+            {rulesDirty && (
+              <>
+                <Button className={cn("h-8 gap-1.5", OFF)} disabled={ruleProblems.length > 0} onClick={saveRules}>
+                  <Save className="h-3.5 w-3.5" />品番ノードに付けるラベルの一覧を保存
+                </Button>
+                <span className="text-xs text-amber-700">
+                  {ruleProblems.length > 0 ? "入力を直すと保存できます" : "保存していない変更があります（保存すると取り込みに使えます）"}
+                </span>
+              </>
+            )}
+          </div>
+        </Section>
+
         {/* エクセル */}
-        <Section title="2. SO部品摘要表のファイル（エクセル）を選ぶ">
+        <Section title="3. SO部品摘要表のファイル（エクセル）を選ぶ">
           <div className="flex flex-wrap items-center gap-3">
             <label className={cn(buttonVariants({ variant: "outline" }), "h-8 cursor-pointer gap-1.5 shadow-sm")}>
               <FileSpreadsheet className="h-4 w-4" />ファイルを選ぶ（.xlsx・複数可）
@@ -534,14 +695,14 @@ export function TableImportScreen({ active }: { active?: boolean }) {
 
         {/* 登録の結果（登録が済むと抽出結果は閉じるので、その場所に出す） */}
         {result && !check && (
-          <Section title="3. 登録の結果">
+          <Section title="4. 登録の結果">
             <p className="text-sm text-foreground">{result}</p>
           </Section>
         )}
 
         {/* 抽出結果 */}
         {check && tables && (
-          <Section title="3. 抽出結果を確かめて登録する">
+          <Section title="4. 抽出結果を確かめて登録する">
             {/* 登録している間は、選択やチェックを変えられないようにする */}
             <fieldset disabled={applying} className="min-w-0 space-y-4">
               {tables.sheetsWithoutHeader.length > 0 && (
@@ -695,6 +856,7 @@ function PreviewView({
     return m
   }, [plan.links])
   const headerByKey = useMemo(() => new Map(headers.map((h) => [h.recordKey, h])), [headers])
+  const unmatched = useMemo(() => details.filter((d) => d.unmatched.length > 0), [details])
 
   // 一覧の絞り込みとページ送り（全件を見られるように。1ページ PAGE 件）
   const PAGE = 200
@@ -874,7 +1036,10 @@ function PreviewView({
                     <td className={cn(td, "text-center")}>
                       <input type="checkbox" disabled={noLink} checked={on} onChange={(e) => onToggleDetail(d.name, e.target.checked)} />
                     </td>
-                    <td className={cn(td, reg, "whitespace-nowrap")}>{draft.detail.labelName}</td>
+                    <td className={cn(td, reg, "min-w-40")}>
+                      <LabelChips names={d.labelNames} />
+                      {d.addedLabels.length > 0 && <div className="mt-0.5 text-xs text-muted-foreground">足すラベル：{d.addedLabels.join("、")}</div>}
+                    </td>
                     <td className={cn(td, reg, "whitespace-nowrap")}>
                       <div className="font-medium">{d.name}</div>
                       {d.writtenAs.some((w) => w !== d.name) && (
@@ -888,7 +1053,8 @@ function PreviewView({
                     ))}
                     <td className={cn(td, reg, "whitespace-nowrap")}>{d.recordSources && (detailSources.get(d.name) ?? []).map((x) => <div key={x}>{x}</div>)}</td>
                     <td className={cn(td, "min-w-48 border-l")}>
-                      {noLink ? "登録しない（登録するリレーションシップがないため）" : d.status === "new" ? "新規" : d.status === "updated" ? (d.recordSources ? "今あるノードに登録（プロパティの値と出典を登録する）" : "今あるノードに登録（プロパティの値を登録する）")
+                      {noLink ? "登録しない（登録するリレーションシップがないため）" : d.status === "new" ? "新規"
+                        : d.status === "updated" ? `今あるノードに登録（${[d.changedProps && "プロパティの値", d.addedLabels.length > 0 && "ラベル", d.recordSources && "出典"].filter(Boolean).join("と")}を登録する）`
                         : d.recordSources ? "今あるノードに登録（同じ値が登録済みのため、出典だけ登録する）" : "今あるノードに登録（同じ値が登録済みのため、プロパティは登録しない）"}
                     </td>
                     <td className={cn(td, "whitespace-nowrap text-muted-foreground")}>{d.firstAt}</td>
@@ -988,6 +1154,26 @@ function PreviewView({
                     {plan.outOfTarget.map((o) => (
                       <tr key={o.value}><td className={td}>{o.value}</td><td className={cn(td, "tabular-nums")}>{o.rows}</td><td className={cn(td, "text-muted-foreground")}>{o.example}</td></tr>
                     ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+            <div>
+              <div className="mb-1 font-medium">記号に合わなかった品番（部品名の「ラベル付与の識別テキスト」の直後の英字が、記号の一覧にないもの）</div>
+              {unmatched.length === 0 ? <div className="text-muted-foreground">ありません</div> : (
+                <table className="w-auto">
+                  <thead><tr><th className={cn(h2, plainHead)}>ノード名</th><th className={cn(h2, plainHead)}>読んだ英字</th><th className={cn(h2, plainHead)}>部品名</th></tr></thead>
+                  <tbody>
+                    {unmatched.slice(0, LIST_LIMIT).map((d) => (
+                      <tr key={d.name}>
+                        <td className={cn(td, "whitespace-nowrap")}>{d.name}</td>
+                        <td className={cn(td, "whitespace-nowrap")}>{d.unmatched.map((c) => c || "（英字なし）").join("、")}</td>
+                        <td className={cn(td, "text-muted-foreground")}>{d.properties["部品名"] ?? ""}</td>
+                      </tr>
+                    ))}
+                    {unmatched.length > LIST_LIMIT && (
+                      <tr><td colSpan={3} className="px-2 py-2 text-xs text-muted-foreground">ほか {unmatched.length - LIST_LIMIT} 件（先頭の {LIST_LIMIT} 件だけを表示しています）</td></tr>
+                    )}
                   </tbody>
                 </table>
               )}

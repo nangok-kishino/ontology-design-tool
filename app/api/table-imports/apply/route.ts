@@ -16,6 +16,7 @@ import {
 import { addSourceDocName, recordsSources } from "@/lib/node-sources"
 import { recordingLabels } from "@/lib/node-sources-server"
 import {
+  TABLE_IMPORT_CONTAINER,
   TABLE_IMPORT_RECORD_CONTAINER,
   detailProperties,
   headerNodeName,
@@ -26,18 +27,21 @@ import {
   type TableImportRecord,
   type TableImportSettingBody,
 } from "@/lib/table-import"
-import { cleanModels, soPartsSetting } from "@/lib/so-parts-import"
+import { cleanModels, labelMarkers, labelRulesDocId, partLabels, soPartsSetting, type LabelRulesDoc } from "@/lib/so-parts-import"
+import { syncNodeCopies } from "@/lib/relationship-copies"
 
 // SO部品摘要表の取り込みの登録。画面が取り込み案を小分けにして順に送ってくる。
 //   check   … 登録の前に、ラベル・リレーションシップタイプ・プロパティ定義の有無と、既に登録済みのものを返す
 //   schema  … 足りないプロパティ定義を作る
 //   headers … 始点ノード（例：SO）を作る。同じ行から作ったものは「登録済み」として飛ばす
-//   details … 終点ノード（例：品番）を作る。既にあれば、書き方の並びと展開の印だけを足す
+//   details … 終点ノード（例：品番）を作る。既にあれば、書き方の並びと展開の印だけを足す。
+//             部品名から求めたラベル（品番ノードに付けるラベルの一覧）も付ける。既にあるノードには、足りないラベルだけを足す
 //   links   … リレーションシップを作る。同じ組み合わせが既にあれば飛ばす
 // 名前が同じものを同じものとして扱うのは、終点ノード（品目番号のように、名前で1つに決まるもの）だけ。
 // 推測で同じものとみなすこと（正規化した名前での照合など）はしない。
 
 type Schema = {
+  labels: Label[]
   headerLabel?: Label
   detailLabel?: Label
   relType?: RelationshipType
@@ -85,7 +89,7 @@ async function loadSchema(projectId: string, s: TableImportSettingBody): Promise
     ...s.detail.properties.map((p) => ({ name: p.property, dataType: p.dataType })),
     ...(s.detail.expansion ? [{ name: s.detail.expansion.property, dataType: "真偽値" }] : []),
   ])
-  return { headerLabel, detailLabel, relType, problems, missingProps }
+  return { labels, headerLabel, detailLabel, relType, problems, missingProps }
 }
 
 async function labelNodes(projectId: string, labelId: string) {
@@ -152,7 +156,7 @@ export async function POST(request: NextRequest) {
         headerNodes: headers.map((n) => ({ id: n.id, name: n.name, recordSources: recordsSources(n, recLabels) })),
         // 記録が残っていても、ノードが消されていれば登録済みとはみなさない
         records: records.filter((r) => headerIds.has(r.nodeId)),
-        details: details.map((n) => ({ id: n.id, name: n.name, properties: n.properties ?? {}, recordSources: recordsSources(n, recLabels) })),
+        details: details.map((n) => ({ id: n.id, name: n.name, labelIds: n.labelIds ?? [], properties: n.properties ?? {}, recordSources: recordsSources(n, recLabels) })),
         // 始点・終点のラベルの、ノード名の制約（半角の英数字・記号だけ）。画面はこれに従って名前を直して見せる
         codeName: { header: !!schema.headerLabel?.codeName, detail: !!schema.detailLabel?.codeName },
         // 始点・終点のラベルの「出典を記録する」。新しく作るノードに出典を足すかどうか
@@ -248,6 +252,16 @@ export async function POST(request: NextRequest) {
         if (badDetail) return NextResponse.json({ error: `ラベル「${detailLabel.name}」のノード名は半角の英数字・記号だけです。「${badDetail.name}」は登録できません` }, { status: 400 })
       }
       const nodeC = await getContainer(CONTAINERS.nodes)
+      // 品番ノードに付けるラベル：保存してある一覧と、取り込む機種の「ラベル付与の識別テキスト」から、部品名で決める。
+      // プロジェクトにないラベル（一覧に残っていても消されたもの）は付けない
+      const ruleId = labelRulesDocId(projectId)
+      const { resource: ruleDoc } = await (await getContainer(TABLE_IMPORT_CONTAINER)).item(ruleId, ruleId).read<LabelRulesDoc>()
+        .catch(() => ({ resource: undefined }))
+      const validLabelIds = new Set(schema.labels.map((l) => l.id))
+      const markers = labelMarkers(cleanModels(body.models))
+      const partProp = setting.detail.properties.find((p) => p.source.kind === "column" && p.source.column === "品目名")?.property ?? "部品名"
+      const labelsFor = (props: Record<string, string>) =>
+        partLabels(props[partProp] ?? "", markers, ruleDoc?.rules ?? []).labelIds.filter((id) => validLabelIds.has(id))
       // 既にある終点ノードとは名前の一致で突き合わせる。一致したら、そのノードに部品名を「／」で追記する
       const names = [...new Set(items.map((d) => d.name))]
       const { resources: found } = await nodeC.items
@@ -267,15 +281,22 @@ export async function POST(request: NextRequest) {
           const node = byName.get(d.name)
           if (node) {
             const props = detailProperties(d, setting.detail, node.properties)
-            if (sameProperties(node.properties, props)) {
+            // 付いているラベルは外さず、足りないラベルだけを足す
+            const addLabels = labelsFor(props).filter((id) => !(node.labelIds ?? []).includes(id))
+            if (sameProperties(node.properties, props) && addLabels.length === 0) {
               results.push({ name: d.name, nodeId: node.id, status: "unchanged" })
               return
             }
-            await retryThrottled(() => nodeC.item(node.id, node.id).replace<GraphNode>({ ...node, properties: props, updatedBy: actor, updatedAt: now }))
+            const next: GraphNode = { ...node, labelIds: [...(node.labelIds ?? []), ...addLabels], properties: props, updatedBy: actor, updatedAt: now }
+            await retryThrottled(() => nodeC.item(node.id, node.id).replace<GraphNode>(next))
+            // ラベルを足したら、リレーションシップに持たせているラベルの写しも合わせる
+            if (addLabels.length > 0) await retryThrottled(() => syncNodeCopies(next))
             results.push({ name: d.name, nodeId: node.id, status: "updated" })
             return
           }
-          const created = newNode(projectId, d.name, detailLabel.id, detailProperties(d, setting.detail), actor, [])
+          const props = detailProperties(d, setting.detail)
+          const created = newNode(projectId, d.name, detailLabel.id, props, actor, [])
+          created.labelIds = [detailLabel.id, ...labelsFor(props).filter((id) => id !== detailLabel.id)]
           await retryThrottled(() => nodeC.items.create(created))
           results.push({ name: d.name, nodeId: created.id, status: "created" })
         }),

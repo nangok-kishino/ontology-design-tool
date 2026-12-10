@@ -335,7 +335,9 @@ function sourceValue(r: TableRow, src: PropertySource, maps: Map<string, Map<str
   }
   const v = r.values[src.column] ?? ""
   if (!v || src.kind === "column") return v
-  return maps.get(src.valueMapId)?.get(v.slice(0, src.prefixLength)) ?? ""
+  // 先頭の文字は、絞り込み（対象の機種か）と同じく全角を半角に直し、空白を除いてから対応表で引く（ファイルに「Ｃ２…」と書かれていても当たるように）
+  const map = maps.get(src.valueMapId)
+  return map?.get(toHalfWidthCode(trimName(v)).slice(0, src.prefixLength)) ?? map?.get(v.slice(0, src.prefixLength)) ?? ""
 }
 
 function propertyValue(r: TableRow, p: PropertyMapping, maps: Map<string, Map<string, string>>): string {
