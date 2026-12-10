@@ -1,6 +1,7 @@
 "use client"
 
-// ノード名寄せ（グラフデータ作成）。統合済み以外のノードを名寄せ済みかどうかに関わらず並べ、同じものを束ねて確定する。
+// ノード名寄せ（グラフデータ作成）。今のグループ（代表と、統合済みの別名）をそのまま並べ、自由に組み替えて確定する。
+// 確定すると、開いたときから変えた分だけを、代表の入れ替え・統合の解除・統合として行う（lib/name-resolution-plan.ts）。
 // 品番・SO のような「ノード名は半角の英数字・記号だけ」のラベル（Label.codeName）のノードは、
 // 名寄せ（統合・別名）を使わない決まりなので出さない。
 //
@@ -21,6 +22,7 @@ import { cn } from "@/lib/utils"
 import { widthFoldName } from "@/lib/normalize"
 import { LabelChips } from "@/components/label-chip"
 import type { GraphNode, Label } from "@/lib/graph-types"
+import { planResolution, type ResolutionStep } from "@/lib/name-resolution-plan"
 import { Check, CheckCheck, Loader2 } from "lucide-react"
 import {
   DndContext, DragOverlay, PointerSensor, pointerWithin, useDraggable, useDroppable,
@@ -106,8 +108,7 @@ function BundleCard({ bundle, labelNames, onMakeCanonical }: {
         hasChildren ? "border border-border bg-muted/20 p-3" : "",
         isOver ? "ring-2 ring-ring ring-offset-2" : "",
       )}>
-      <NodeChip node={bundle.canonical} labelNames={labelNames(bundle.canonical)}
-        disabled={hasChildren} showCheck />
+      <NodeChip node={bundle.canonical} labelNames={labelNames(bundle.canonical)} showCheck />
       {hasChildren && (
         <div className="mt-2 space-y-1.5">
           {bundle.children.map((c) => (
@@ -136,6 +137,8 @@ export function NodeNameCheckDialog({
   onResolved: () => void
 }) {
   const [bundles, setBundles] = useState<Bundle[]>([])
+  // 開いたときの各ノードの代表（別名なら代表の id、代表・単独なら null）。確定のときに、組み替えた結果と比べる
+  const [initialRep, setInitialRep] = useState<Map<string, string | null>>(new Map())
   const [loading, setLoading] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -155,27 +158,41 @@ export function NodeNameCheckDialog({
     setLoading(true)
     setError(null)
     try {
-      const all: GraphNode[] = await fetch(`/api/nodes?projectId=${projectId}`).then((r) => r.json())
+      const all: GraphNode[] = await fetch(`/api/nodes?projectId=${projectId}&includeMerged=1`).then((r) => r.json())
+      const list = Array.isArray(all) ? all : []
       const codeLabelIds = new Set(labels.filter((l) => l.codeName).map((l) => l.id))
-      const targets = (Array.isArray(all) ? all : []).filter(
+      // 代表・単独のノード（統合済み以外）のうち、対象のラベルのもの
+      const targets = list.filter(
         (n) => n.status !== "merged" && !(n.labelIds ?? []).some((id) => codeLabelIds.has(id))
           && (labelId === null ? true : labelId === "__none__" ? (n.labelIds ?? []).length === 0 : (n.labelIds ?? []).includes(labelId)),
       )
-      // 下ごしらえ：ラベル集合が同じで、名前が全角・半角の違いだけのものを、最初から入れ子で提示する
+      const targetIds = new Set(targets.map((n) => n.id))
+      // 今のグループ：代表ごとに、統合済みの別名を集める
+      const aliasesOf = new Map<string, GraphNode[]>()
+      for (const n of list) {
+        if (n.status !== "merged" || !n.mergedInto || !targetIds.has(n.mergedInto)) continue
+        aliasesOf.set(n.mergedInto, [...(aliasesOf.get(n.mergedInto) ?? []), n])
+      }
+      const rep0 = new Map<string, string | null>()
+      for (const n of targets) {
+        rep0.set(n.id, null)
+        for (const a of aliasesOf.get(n.id) ?? []) rep0.set(a.id, n.id)
+      }
+      // 下ごしらえ：ラベル集合が同じで、名前が全角・半角の違いだけのグループを、最初から1つにまとめて提示する
       const buckets = new Map<string, GraphNode[]>()
       for (const n of targets) {
         const key = bundleKey(n)
-        const arr = buckets.get(key)
-        if (arr) arr.push(n)
-        else buckets.set(key, [n])
+        buckets.set(key, [...(buckets.get(key) ?? []), n])
       }
       const initial: Bundle[] = []
       for (const members of buckets.values()) {
-        // 代表の初期値＝最も長い表記（より完全な形とみなす）
+        // 代表の初期値＝今の代表のうち、最も長い表記（より完全な形とみなす）
         const canonical = members.reduce((a, b) => (b.name.length > a.name.length ? b : a))
-        initial.push({ canonical, children: members.filter((m) => m.id !== canonical.id) })
+        const children = members.filter((m) => m.id !== canonical.id).flatMap((m) => [m, ...(aliasesOf.get(m.id) ?? [])])
+        initial.push({ canonical, children: [...(aliasesOf.get(canonical.id) ?? []), ...children] })
       }
       initial.sort((a, b) => a.canonical.name.localeCompare(b.canonical.name, "ja"))
+      setInitialRep(rep0)
       setBundles(initial)
     } catch {
       setError("ノードの取得に失敗しました")
@@ -261,18 +278,44 @@ export function NodeNameCheckDialog({
   }
 
   const totalCount = bundles.reduce((n, b) => n + 1 + b.children.length, 0)
-  const mergeCount = bundles.reduce((n, b) => n + b.children.length, 0)
 
-  const conflicts = useMemo(
-    () => bundles.filter((b) => b.children.length > 0).flatMap(propertyConflicts),
-    [bundles],
-  )
+  // 確定したときに行う処理：組み替えた結果と、開いたときの状態の差
+  const steps = useMemo<ResolutionStep[]>(() => {
+    const finalRep = new Map<string, string | null>()
+    for (const b of bundles) {
+      finalRep.set(b.canonical.id, null)
+      for (const c of b.children) finalRep.set(c.id, b.canonical.id)
+    }
+    return planResolution(initialRep, finalRep)
+  }, [bundles, initialRep])
+  const counts = {
+    merge: steps.filter((x) => x.action === "merge").length,
+    unmerge: steps.filter((x) => x.action === "unmerge").length,
+    swap: steps.filter((x) => x.action === "swap").length,
+  }
+
+  // 統合する先ごとの、プロパティの値の食い違い。比べるのは、代表（入れ替えるなら元の代表から引き継ぐ値）と、今回統合するノード
+  const mergeGroups = useMemo(() => {
+    const byId = new Map<string, GraphNode>()
+    for (const b of bundles) { byId.set(b.canonical.id, b.canonical); for (const c of b.children) byId.set(c.id, c) }
+    const out: Bundle[] = []
+    for (const b of bundles) {
+      const losers = steps.filter((x) => x.action === "merge" && x.canonicalId === b.canonical.id)
+        .map((x) => byId.get((x as { loserId: string }).loserId)).filter((n): n is GraphNode => !!n)
+      if (losers.length === 0) continue
+      const swap = steps.find((x) => x.action === "swap" && x.aliasId === b.canonical.id) as { canonicalId: string } | undefined
+      const base = swap ? byId.get(swap.canonicalId) : undefined
+      out.push({ canonical: { ...b.canonical, properties: (base ?? b.canonical).properties }, children: losers })
+    }
+    return out
+  }, [bundles, steps])
+  const conflicts = useMemo(() => mergeGroups.flatMap(propertyConflicts), [mergeGroups])
 
   // 確定：値の食い違いがあれば、先に代表に残す値を選んでもらう（初期値は代表の今の値）
   const handleConfirm = () => {
     if (conflicts.length > 0 && choices === null) {
       setChoices(Object.fromEntries(conflicts.map((c) => {
-        const b = bundles.find((x) => x.canonical.id === c.canonicalId)!
+        const b = mergeGroups.find((x) => x.canonical.id === c.canonicalId)!
         return [`${c.canonicalId}::${c.key}`, (b.canonical.properties ?? {})[c.key] ?? ""]
       })))
       return
@@ -285,42 +328,42 @@ export function NodeNameCheckDialog({
     setBusy(true)
     setError(null)
     try {
-      const standaloneIds: string[] = []
-      for (const b of bundles) {
-        if (b.children.length === 0) {
-          standaloneIds.push(b.canonical.id)
-          continue
-        }
-        // 代表に残すプロパティ：食い違うものは人が選んだ値（空を選んだら外す）、それ以外は代表の今の値
-        const canonicalProperties: Record<string, string> = { ...(b.canonical.properties ?? {}) }
-        for (const c of propertyConflicts(b)) {
-          const v = choices?.[`${b.canonical.id}::${c.key}`] ?? canonicalProperties[c.key] ?? ""
-          if (v === "") delete canonicalProperties[c.key]
-          else canonicalProperties[c.key] = v
-        }
-        // 配下を代表へ統合（merge が代表のチェック済み化もする）。
-        // 辞書に残す手法：全角・半角の違いだけで同じラベルなら「正規化」、それ以外は人が重ねたので「手で」
-        for (const child of b.children) {
-          const method = bundleKey(child) === bundleKey(b.canonical) ? "normalize" : "manual"
-          const res = await fetch("/api/nodes/resolve", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              projectId, action: "merge",
-              loserId: child.id, canonicalId: b.canonical.id, method, canonicalProperties,
-            }),
-          })
-          if (!res.ok) throw new Error()
-        }
-      }
-      if (standaloneIds.length > 0) {
+      const post = async (body: Record<string, unknown>) => {
         const res = await fetch("/api/nodes/resolve", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ projectId, action: "confirm", nodeIds: standaloneIds }),
+          body: JSON.stringify({ projectId, ...body }),
         })
         if (!res.ok) throw new Error()
       }
+      const byId = new Map<string, GraphNode>()
+      for (const b of bundles) { byId.set(b.canonical.id, b.canonical); for (const c of b.children) byId.set(c.id, c) }
+      // 代表に残すプロパティ：食い違うものは人が選んだ値（空を選んだら外す）、それ以外は代表の今の値（入れ替えるなら元の代表の値）
+      const propsFor = new Map<string, Record<string, string>>()
+      for (const g of mergeGroups) {
+        const props: Record<string, string> = { ...(g.canonical.properties ?? {}) }
+        for (const c of propertyConflicts(g)) {
+          const v = choices?.[`${g.canonical.id}::${c.key}`] ?? props[c.key] ?? ""
+          if (v === "") delete props[c.key]
+          else props[c.key] = v
+        }
+        propsFor.set(g.canonical.id, props)
+      }
+      // 代表の入れ替え → 統合の解除 → 統合 の順に行う（merge が代表のチェック済み化もする）。
+      // 辞書に残す手法：全角・半角の違いだけで同じラベルなら「正規化」、それ以外は人が重ねたので「手で」
+      for (const st of steps) {
+        if (st.action === "swap") await post({ action: "swap", aliasId: st.aliasId, canonicalId: st.canonicalId })
+        else if (st.action === "unmerge") await post({ action: "unmerge", nodeId: st.nodeId })
+        else {
+          const loser = byId.get(st.loserId)
+          const canonical = byId.get(st.canonicalId)
+          const method = loser && canonical && bundleKey(loser) === bundleKey(canonical) ? "normalize" : "manual"
+          await post({ action: "merge", loserId: st.loserId, canonicalId: st.canonicalId, method, canonicalProperties: propsFor.get(st.canonicalId) })
+        }
+      }
+      // 重ねていないものは「別物」として確定する（まだ確定していないものだけ）
+      const standaloneIds = bundles.filter((b) => b.children.length === 0 && b.canonical.status !== "confirmed").map((b) => b.canonical.id)
+      if (standaloneIds.length > 0) await post({ action: "confirm", nodeIds: standaloneIds })
       onResolved()
       onOpenChange(false)
     } catch {
@@ -338,10 +381,10 @@ export function NodeNameCheckDialog({
         <DialogHeader><DialogTitle>ノード名寄せ{labelId === "__none__" ? "（ラベルなし）" : labelId ? `（${labels.find((l) => l.id === labelId)?.name ?? ""}）` : ""}</DialogTitle></DialogHeader>
 
         <p className="text-sm text-muted-foreground">
-          同じものだと思うノードは、カードを重ねて束ねてください。束ねた先（チェックの付いたカード）が代表になり、
-          残りは代表の別名として統合されます。束の中のカードを押すと、そのカードが代表になります。重ねていないものは「別物」としてそのまま確定します。
+          今のグループ（代表と、統合済みの別名）をそのまま出しています。カードを重ねる・外す・別のグループへ移す・グループごと重ねる・束の中のカードを押して代表にする、で組み替えてください。
+          束ねた先（チェックの付いたカード）が代表になり、残りは代表の別名になります。確定すると、変えた分だけを反映します。重ねていないものは「別物」として確定します。
           <strong className="font-medium text-foreground">自動では統合しません。</strong>
-          ラベルが同じで、名前が全角・半角の違いだけのものを、あらかじめ束ねて出しています。
+          ラベルが同じで、名前が全角・半角の違いだけのものは、あらかじめ束ねて出しています。
         </p>
 
         {choices !== null ? (
@@ -349,7 +392,7 @@ export function NodeNameCheckDialog({
             <p className="text-sm text-muted-foreground">
               統合する束で、プロパティの値が食い違っています。代表に残す値を選んでください。選ばなかった値は、統合済みのノードに残ります。
             </p>
-            {bundles.filter((b) => b.children.length > 0).map((b) => {
+            {mergeGroups.map((b) => {
               const list = propertyConflicts(b)
               if (list.length === 0) return null
               return (
@@ -425,7 +468,7 @@ export function NodeNameCheckDialog({
         {bundles.length > 0 && (
           <DialogFooter className="flex-col items-stretch gap-2 sm:flex-row sm:items-center sm:justify-between">
             <span className="text-xs text-muted-foreground">
-              ノード {totalCount}件{mergeCount > 0 ? `／うち ${mergeCount}件を統合` : ""}
+              ノード {totalCount}件／確定すると：統合 {counts.merge} 件・統合を解除 {counts.unmerge} 件・代表の入れ替え {counts.swap} 件
             </span>
             <div className="flex gap-2">
               {choices !== null && (

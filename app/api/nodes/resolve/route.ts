@@ -74,6 +74,19 @@ export async function POST(request: NextRequest) {
         return NextResponse.json({ error: "プロジェクトが一致しません" }, { status: 400 })
       }
 
+      // loser が代表として持っていた別名ノード（グループごと統合するとき）。新しい代表に付け直す
+      const { resources: loserChildren } = await nodes.items
+        .query<GraphNode>({
+          query: "SELECT * FROM c WHERE c.projectId = @p AND c.mergedInto = @l",
+          parameters: [{ name: "@p", value: projectId }, { name: "@l", value: loserId }],
+        })
+        .fetchAll()
+      const absorbed = new Set<string>()
+      for (const c of loserChildren) {
+        absorbed.add(c.name)
+        for (const a of c.aliases ?? []) absorbed.add(a)
+      }
+
       // 代表の別名に loser の名前とその別名を足す
       const aliasSet = new Set<string>(canonical.aliases ?? [])
       aliasSet.add(loser.name)
@@ -137,9 +150,21 @@ export async function POST(request: NextRequest) {
         })
         .fetchAll()
       // どのリレーションシップのどちらの端を付け替えたかを統合済みノードに残す（統合を解除したら元へ戻す）
-      const relinked: RelinkedRelationship[] = rels.map((r) => ({
-        id: r.id, start: r.startNodeId === loserId, end: r.endNodeId === loserId,
-      }))
+      // loser の別名ノードから付け替えてきた分は、その別名ノードの記録に任せる（loser の分には入れない）
+      const childRel = new Map<string, { start: boolean; end: boolean }>()
+      for (const c of loserChildren) {
+        for (const x of c.relinkedRelationships ?? []) {
+          const prev = childRel.get(x.id) ?? { start: false, end: false }
+          childRel.set(x.id, { start: prev.start || x.start, end: prev.end || x.end })
+        }
+      }
+      const relinked: RelinkedRelationship[] = rels
+        .map((r) => ({
+          id: r.id,
+          start: r.startNodeId === loserId && !childRel.get(r.id)?.start,
+          end: r.endNodeId === loserId && !childRel.get(r.id)?.end,
+        }))
+        .filter((x) => x.start || x.end)
       for (const r of rels) {
         await relContainer.item(r.id, r.id).replace({
           ...r,
@@ -154,10 +179,15 @@ export async function POST(request: NextRequest) {
         })
       }
 
+      for (const c of loserChildren) {
+        await nodes.item(c.id, c.id).replace({ ...c, mergedInto: canonicalId, updatedBy: actor, updatedAt: nowIso })
+      }
       await nodes.item(loserId, loserId).replace({
         ...loser,
         status: "merged",
         mergedInto: canonicalId,
+        // loser の別名は、自分の分だけを残す（別名ノードは新しい代表に直接付くため。統合を解除したときに外すのはこの分だけ）
+        aliases: (loser.aliases ?? []).filter((a) => !absorbed.has(a)),
         relinkedRelationships: relinked,
         updatedBy: actor,
         updatedAt: nowIso,
