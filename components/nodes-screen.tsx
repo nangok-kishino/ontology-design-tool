@@ -125,8 +125,18 @@ export function NodesScreen({ initialSelectedLabelId, active }: {
     () => nodes.filter((n) => !(n.labelIds ?? []).some((id) => labelById.get(id)?.codeName)),
     [nodes, labelById],
   )
-  const nameCheckTargetCount = nameCheckTargets.length
-  const uncheckedCount = useMemo(() => nameCheckTargets.filter((n) => !nameChecked(n)).length, [nameCheckTargets])
+  // 名寄せは、左のラベル一覧で選んだラベルのノードだけを対象にする（「すべて」なら全ラベル）
+  const nameCheckLabelId = labelFilter === ALL ? null : labelFilter === UNLABELED ? "__none__" : labelFilter
+  const nameCheckNoUse = !!nameCheckLabelId && nameCheckLabelId !== "__none__" && !!labelById.get(nameCheckLabelId)?.codeName
+  const scopedNameCheckTargets = useMemo(
+    () => nameCheckTargets.filter((n) =>
+      nameCheckLabelId === null ? true
+        : nameCheckLabelId === "__none__" ? (n.labelIds ?? []).length === 0
+          : (n.labelIds ?? []).includes(nameCheckLabelId)),
+    [nameCheckTargets, nameCheckLabelId],
+  )
+  const nameCheckTargetCount = nameCheckNoUse ? 0 : scopedNameCheckTargets.length
+  const uncheckedCount = useMemo(() => scopedNameCheckTargets.filter((n) => !nameChecked(n)).length, [scopedNameCheckTargets])
   // ラベルの付け方の実績（上位ラベルの付け忘れを知らせる。自動では付けない）
   const implied = useMemo(() => impliedLabels(nodes, labels), [nodes, labels])
   const labelName = useCallback((id: string) => labelById.get(id)?.name ?? "（削除済み）", [labelById])
@@ -490,17 +500,13 @@ export function NodesScreen({ initialSelectedLabelId, active }: {
     }
   }
 
-  // 名寄せのボタン：目立たせず一覧の見出しの横に置く。名寄せできるノードが2件ないときは押せない
+  // 名寄せのボタン：「ノードを追加」と同じ枠付きのボタン。名寄せできるノードが2件ないとき・名寄せを使わないラベルのときは押せない
   const nameCheckButton = (
-    <Button size="sm" variant="ghost" className="h-8 gap-1.5 text-xs text-muted-foreground"
+    <Button size="sm" variant="outline" className="h-8 shrink-0 gap-1.5 bg-transparent"
       onClick={() => setShowNameCheck(true)} disabled={nameCheckTargetCount < 2}>
       <Merge className="h-3.5 w-3.5" />
-      名寄せ
-      {uncheckedCount > 0 && (
-        <Badge variant="secondary" className="ml-0.5 h-5 px-1.5 font-normal">
-          未{uncheckedCount}
-        </Badge>
-      )}
+      {labelFilter !== ALL && labelFilter !== UNLABELED ? `${labelName(labelFilter)} を名寄せする` : labelFilter === UNLABELED ? "ラベルなしを名寄せする" : "名寄せする"}
+      {!nameCheckNoUse && `（未チェック ${uncheckedCount.toLocaleString()} 件）`}
     </Button>
   )
 
@@ -614,20 +620,20 @@ export function NodesScreen({ initialSelectedLabelId, active }: {
 
         {/* 中央：ノード一覧 */}
         <div className="flex flex-1 flex-col overflow-hidden border-r border-border">
-          <div className="flex items-center justify-between gap-3 px-6 py-3">
-            <div className="flex min-w-0 items-center gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-3">
+            <div className="flex min-w-0 flex-wrap items-center gap-3">
               <h2 className="shrink-0 text-base font-semibold text-foreground">
                 {labelFilter === ALL ? "すべてのノード"
                   : labelFilter === UNLABELED ? "ラベルなしのノード"
                     : `${labelName(labelFilter)} のノード`}
               </h2>
-              <div className="relative w-56">
+              <div className="relative w-56 shrink-0">
                 <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
                 <Input value={query} onChange={(e) => setQuery(e.target.value)}
                   placeholder="ノード名で検索" className="h-8 pl-7" />
               </div>
               {nameCheckTargetCount < 2 ? (
-                <Tooltip content="名寄せできるノードが2件以上ないため、押せません">{nameCheckButton}</Tooltip>
+                <Tooltip content={nameCheckNoUse ? "品番・SO のように名寄せを使わないラベルのため、押せません" : "名寄せできるノードが2件以上ないため、押せません"}>{nameCheckButton}</Tooltip>
               ) : nameCheckButton}
             </div>
             <Button size="sm" variant="outline" className="h-8 shrink-0 gap-1.5 bg-transparent"
@@ -636,7 +642,7 @@ export function NodesScreen({ initialSelectedLabelId, active }: {
             </Button>
           </div>
 
-          <div className="flex items-center gap-2 px-6 pb-3 text-xs">
+          <div className="flex flex-wrap items-center gap-2 px-6 pb-3 text-xs">
             <span className="shrink-0 text-muted-foreground">表示フィルター：</span>
             {([
               { key: "all", label: "全て" },
@@ -1007,6 +1013,7 @@ export function NodesScreen({ initialSelectedLabelId, active }: {
         onOpenChange={setShowNameCheck}
         projectId={projectId ?? null}
         labels={labels}
+        labelId={nameCheckLabelId}
         onResolved={fetchAll}
       />
     </div>

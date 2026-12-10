@@ -115,12 +115,15 @@ export function NodeNameCheckDialog({
   onOpenChange,
   projectId,
   labels,
+  labelId = null,
   onResolved,
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
   projectId: string | null
   labels: Label[]
+  // 対象のラベル（null は全ラベル、"__none__" はラベルなし）。名寄せの画面に出すのも、確定するのも、このラベルのノードだけ
+  labelId?: string | null
   onResolved: () => void
 }) {
   const [bundles, setBundles] = useState<Bundle[]>([])
@@ -146,7 +149,8 @@ export function NodeNameCheckDialog({
       const all: GraphNode[] = await fetch(`/api/nodes?projectId=${projectId}`).then((r) => r.json())
       const codeLabelIds = new Set(labels.filter((l) => l.codeName).map((l) => l.id))
       const targets = (Array.isArray(all) ? all : []).filter(
-        (n) => n.status !== "merged" && !(n.labelIds ?? []).some((id) => codeLabelIds.has(id)),
+        (n) => n.status !== "merged" && !(n.labelIds ?? []).some((id) => codeLabelIds.has(id))
+          && (labelId === null ? true : labelId === "__none__" ? (n.labelIds ?? []).length === 0 : (n.labelIds ?? []).includes(labelId)),
       )
       // 下ごしらえ：ラベル集合が同じで、名前が全角・半角の違いだけのものを、最初から入れ子で提示する
       const buckets = new Map<string, GraphNode[]>()
@@ -169,7 +173,7 @@ export function NodeNameCheckDialog({
     } finally {
       setLoading(false)
     }
-  }, [projectId, labels])
+  }, [projectId, labels, labelId])
 
   useEffect(() => {
     if (open) load()
@@ -312,7 +316,7 @@ export function NodeNameCheckDialog({
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="flex max-h-[85vh] flex-col sm:max-w-4xl">
-        <DialogHeader><DialogTitle>ノード名寄せ</DialogTitle></DialogHeader>
+        <DialogHeader><DialogTitle>ノード名寄せ{labelId === "__none__" ? "（ラベルなし）" : labelId ? `（${labels.find((l) => l.id === labelId)?.name ?? ""}）` : ""}</DialogTitle></DialogHeader>
 
         <p className="text-sm text-muted-foreground">
           同じものだと思うノードは、カードを重ねて束ねてください。束ねた先（チェックの付いたカード）が代表になり、

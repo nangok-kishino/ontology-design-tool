@@ -16,7 +16,7 @@ export function ListPager({ page, total, onPage, pageSize = LIST_PAGE_SIZE }: {
 }) {
   return (
     <div className="flex shrink-0 items-center gap-2">
-      <span className="text-xs tabular-nums text-muted-foreground">
+      <span className="whitespace-nowrap text-xs tabular-nums text-muted-foreground">
         {total === 0 ? "該当なし" : `${(page * pageSize + 1).toLocaleString()}〜${Math.min(total, (page + 1) * pageSize).toLocaleString()} 件目 ／ ${total.toLocaleString()} 件`}
       </span>
       <Button variant="outline" className={cn("h-7 px-3 text-xs", OFF)} disabled={page === 0} onClick={() => onPage(page - 1)}>前へ</Button>
